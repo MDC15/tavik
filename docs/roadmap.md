@@ -8,9 +8,10 @@ project init and runtime C primitives.
 Independent lexer/parser, name resolution, typed HIR, CFG/MIR, stable diagnostic
 source mapping, direct LLVM IR generation, control-flow borrow analysis.
 
-## 0.3 — language completeness
+## 0.3 — language completeness (in progress)
 Structs/enums, Result/Option, generics, traits, full dataflow ownership checks,
 proper module resolution and deterministic compiler tests/fuzzing.
+Task checklist: [`docs/tasks-0.3.md`](tasks-0.3.md).
 
 ## 0.4 — runtime and standard library
 Allocator integration, strings/collections, IO/filesystem/time/networking,

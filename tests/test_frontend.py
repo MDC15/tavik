@@ -17,6 +17,25 @@ class FrontendTests(unittest.TestCase):
         normalized = normalize('fn main() -> Unit !{} {\n let mut count: i32 = 0\n count += 1\n}\n')
         self.assertIn("var count: Int", normalized)
 
+    def test_generic_type_arguments_normalize(self):
+        source = (
+            "struct Boxed { value: Option<i32> }\n"
+            "fn find(flag: bool) -> Option<i32> !{} {\n"
+            "    if flag { return some(1) } else { return none }\n"
+            "}\n"
+            "fn main() -> Unit !{} {\n"
+            "    let result: Option<i32> = find(true)\n"
+            "    let boxed = Boxed(value: result)\n"
+            "    if let item = boxed.value { assert(item == 1) }\n"
+            "}\n"
+        )
+        normalized = normalize(source)
+        self.assertIn("shape Boxed { value: Option<Int> }", normalized)
+        self.assertIn("returns Option<Int>", normalized)
+        self.assertIn("let result: Option<Int>", normalized)
+        result = compile_source(source, "option.tvk")
+        self.assertFalse([d for d in result.diagnostics if d.severity == "error"])
+
     def test_bad_type_is_rejected(self):
         result = compile_source('fn main() -> Unit !{} {\n let x: i32 = true\n}\n', "bad.tvk")
         self.assertTrue(any(d.severity == "error" for d in result.diagnostics))

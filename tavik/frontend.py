@@ -33,12 +33,36 @@ class FrontendResult:
 class FrontendError(Exception):
     pass
 
+def _split_type_args(text: str) -> list[str]:
+    """Split a comma-separated type argument list at top-level commas."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(text):
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+_TYPE_TOKEN = r"[A-Za-z_][A-Za-z0-9_]*(?:\s*<(?:[^<>]|<[^<>]*>)*>)?"
+
+
 def _map_type(typ: str) -> str:
     value = typ.strip()
     if value.startswith("&mut "):
         value = value[5:].strip()
     elif value.startswith("&"):
         value = value[1:].strip()
+    generic = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*<\s*(.*?)\s*>", value)
+    if generic:
+        name = TYPE_MAP.get(generic.group(1), generic.group(1))
+        args = ", ".join(_map_type(part) for part in _split_type_args(generic.group(2)))
+        return f"{name}<{args}>"
     return TYPE_MAP.get(value, value)
 
 def normalize(source: str) -> str:
@@ -71,17 +95,14 @@ def normalize(source: str) -> str:
     header = re.compile(
         r"(?m)^(?P<indent>[ \t]*)(?:pub\s+)?(?:async\s+)?fn\s+"
         r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<params>[^)]*)\)\s*"
-        r"(?:->\s*(?P<ret>[A-Za-z_][A-Za-z0-9_]*(?:\s*<[^>]+>)?))?\s*"
+        r"(?:->\s*(?P<ret>" + _TYPE_TOKEN + r"))?\s*"
         r"(?:!\s*\{(?P<effects>[^}]*)\})?\s*\{"
     )
     def replace_header(match: re.Match[str]) -> str:
         params_out: list[str] = []
         params = match.group("params").strip()
         if params:
-            # The currently executable subset has scalar/simple parameter types;
-            # nested generic parameter types are deliberately rejected.
-            for raw in params.split(","):
-                raw = raw.strip()
+            for raw in _split_type_args(params):
                 if not raw:
                     continue
                 if ":" not in raw:
@@ -103,11 +124,30 @@ def normalize(source: str) -> str:
         return old + " {"
     text = header.sub(replace_header, text)
     text = re.sub(r"\blet\s+mut\s+", "var ", text)
-    # Surface shorthand `let x: i32` maps to the bootstrap's scalar type names.
-    text = re.sub(r":\s*(i32|i64|int)\b", ": Int", text)
-    text = re.sub(r":\s*(f64|float)\b", ": Float", text)
-    text = re.sub(r":\s*(bool)\b", ": Bool", text)
-    text = re.sub(r":\s*(String|str|string)\b", ": Text", text)
+    # Surface type names (including nested generic arguments) map to bootstrap
+    # scalar type names in annotations and shape fields.
+    def replace_let_annotation(match: re.Match[str]) -> str:
+        return match.group(1) + _map_type(match.group(2)) + match.group(3)
+
+    text = re.sub(
+        r"(?m)^([ \t]*(?:let|var)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*)([^=\n]+?)([ \t]*=)",
+        replace_let_annotation,
+        text,
+    )
+    def replace_shape_fields(match: re.Match[str]) -> str:
+        body = re.sub(
+            r"([A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*)(" + _TYPE_TOKEN + r")",
+            lambda field: field.group(1) + _map_type(field.group(2)),
+            match.group(2),
+        )
+        return match.group(1) + body + match.group(3)
+
+    text = re.sub(
+        r"(shape\s+[A-Za-z_][A-Za-z0-9_]*\s*\{)([^}]*)(\})",
+        replace_shape_fields,
+        text,
+        flags=re.S,
+    )
     # C-family boolean operators are part of Tavik source syntax.
     text = text.replace("&&", " and ").replace("||", " or ")
     return text

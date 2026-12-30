@@ -2,7 +2,7 @@
 
 | Module | Intended APIs | Current status |
 |---|---|---|
-| `std::core` | primitive types, traits, errors | partial scalar primitives; `Option<T>` in interpreter/checker only |
+| `std::core` | primitive types, traits, errors | partial scalar primitives; `Option<T>` (`some`/`none`/`if let`) in checker, interpreter, MIR and native LLVM |
 | `std::io` | print, streams, Read, Write | only scalar print/println intrinsic (`io::println`, `io::print`, `println`) |
 | `std::string` | UTF-8 String/str, parsing | string literals and `len` intrinsic only |
 | `std::collections` | Vec, HashMap, HashSet | not implemented |
@@ -17,8 +17,8 @@
 | `std::gpu` | GPU device/resources | not implemented |
 
 Implemented compiler intrinsics/builtins: `print`/`io::println`, `assert`,
-`min`, `max`, `abs`, `len`. Imports other than `std::io` are rejected by the
-frontend.
+`min`, `max`, `abs`, `len`, `some` (plus `none` via `Option<T>`). Imports other
+than `std::io` are rejected by the frontend.
 
 Planned fallible APIs return `Result<T, E>`; optional lookup returns `Option<T>`.
 No module should be documented as stable until backed by implementation,

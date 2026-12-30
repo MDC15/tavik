@@ -232,6 +232,80 @@ fn main() -> Unit !{io} {
         self.assertEqual(normalize(interp_out), normalize(native))
 
 
+class OptionLoweringTests(unittest.TestCase):
+    OPTION_SOURCE = """
+import std::io
+
+struct Boxed {
+    value: Option<i32>,
+}
+
+fn find(found: bool) -> Option<i32> !{} {
+    if found { return some(7) } else { return none }
+}
+
+fn take(value: Option<i32>) -> Option<i32> !{} {
+    return value
+}
+
+fn main() -> Unit !{io} {
+    let present: Option<i32> = find(true)
+    if let value = present { io::println(value) } else { io::println("none") }
+    let missing: Option<i32> = find(false)
+    if let value = missing { io::println(value) } else { io::println("none") }
+    let explicit: Option<i32> = none
+    io::println(missing == none)
+    io::println(explicit != none)
+    io::println(present != none)
+    let boxed = Boxed(value: present)
+    if let value = boxed.value { io::println(value + 10) }
+    let copied = take(value: boxed.value)
+    if let value = copied { io::println(value) }
+    let nested: Option<Option<i32>> = some(some(42))
+    if let inner = nested {
+        if let value = inner { io::println(value) }
+    }
+}
+"""
+
+    def test_mir_lowers_option_instructions(self):
+        module = lower(self.OPTION_SOURCE)
+        verify_module(module)
+        text = format_mir(module)
+        self.assertIn("= some ", text)
+        self.assertIn("= none", text)
+        self.assertIn("= is_some ", text)
+        self.assertIn("= unwrap ", text)
+        self.assertIn("iflet.then", text)
+        self.assertIn("iflet.merge", text)
+
+    def test_native_option_matches_interpreter(self):
+        checked = compile_source(self.OPTION_SOURCE, "option.tvk")
+        self.assertFalse([d for d in checked.diagnostics if d.severity == "error"])
+        interp_out: list[str] = []
+        Interpreter(checked.program, output=interp_out.append).run()
+        self.assertEqual(interp_out, ["7", "none", "true", "false", "true", "17", "7", "42"])
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = build_native(self.OPTION_SOURCE, Path(tmp) / "option", file="option.tvk")
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip().splitlines(), interp_out)
+
+    def test_option_diagnostics_are_explicit(self):
+        cases = {
+            "let x = none\n": "cannot infer Option type",
+            "let x = some(1)\n    assert(x == some(1))\n": "Option comparison against none only",
+        }
+        for body, message in cases.items():
+            source = f"fn main() -> Unit !{{}} {{\n    {body}}}\n"
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ToolchainError, message):
+                    build_native(source, Path(tmp) / "bad", file="bad.tvk")
+        print_source = "import std::io\nfn main() -> Unit !{io} {\n    io::println(some(1))\n}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ToolchainError, "print does not support type 'Option<Int>'"):
+                build_native(print_source, Path(tmp) / "badprint", file="badprint.tvk")
+
+
 class EmitCliTests(unittest.TestCase):
     def test_emit_mir_cli_is_deterministic(self):
         args = [sys.executable, "-m", "tavik", "emit", "mir", str(ROOT / "examples/hello.tvk")]

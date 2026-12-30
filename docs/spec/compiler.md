@@ -19,6 +19,7 @@ only the generated application is expected to be free of LLVM runtime linkage.
 
 Current MIR has explicit basic blocks, typed locals, branches/jumps/returns,
 arithmetic/comparison operations, direct calls, builtins, struct construction
-and field access, asserts, and contract checks. Option/if-let, fallible calls,
+and field access, `Option<T>` (`some`/`none`/`is_some`/`unwrap` plus `if let`
+control flow), asserts, and contract checks. `Result`/fallible calls,
 borrowed-parameter lowering, deadlines and async are rejected with explicit
 diagnostics until their semantics and backends are implemented.

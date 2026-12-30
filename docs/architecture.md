@@ -28,9 +28,9 @@ The default driver performs:
 `tavik/llvm_backend.py` uses `llvmlite.ir` to generate LLVM IR directly from
 MIR and `llvmlite.binding` to run LLVM's verifier. Clang is invoked only as the
 LLVM optimizer/linker driver; no C source is generated on this path. Current
-LLVM lowering supports scalar values, strings, structs by value, control flow,
-contracts/asserts and builtins; Option, borrowed parameters, fallible functions
-and deadlines are rejected explicitly.
+LLVM lowering supports scalar values, strings, structs by value,
+`Option<T>`/`if let`, control flow, contracts/asserts and builtins; borrowed
+parameters, fallible functions, `Result` and deadlines are rejected explicitly.
 
 `--backend c` selects the legacy bootstrap path
 (`MIR/legacy C lowering -> Clang/LLVM`) for compatibility and differential

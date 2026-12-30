@@ -10,6 +10,11 @@ does. Features not listed as working are not claimed as implemented.
 - `.tvk` source files; `struct` and bootstrap `shape` declarations, scalar and
   string values, struct by-value parameters/returns, field read/write and field
   invariants (`between lower and upper`).
+- `Option<T>` values (`some(value)`, contextual `none`, `if let` bindings, and
+  `== none`/`!= none` comparisons) in the checker, reference interpreter, MIR
+  and native LLVM backend. Unannotated `none`, Option-to-Option equality,
+  printing `Option` values, and the legacy `--backend c` path reject `Option`
+  with explicit diagnostics.
 - Function declarations with explicit scalar/struct parameter and return types
   and effect sets; named or positional arguments.
 - `let`/`let mut`/`var`, assignment and compound assignment, arithmetic and
@@ -42,10 +47,10 @@ does. Features not listed as working are not claimed as implemented.
 - Borrowed parameters (`&T`, `&mut T`, `view`, `viewmut`, `inout`) in the
   native LLVM/C backends; full lifetime inference, polonius-style loan analysis,
   closures capturing references, and async cancellation safety.
-- Direct MIR/LLVM lowering for `Option<T>`/`if let`, `try`/fallible functions,
-  `within` deadlines, generators/async, traits, generics, enums, pattern
-  matching, modules beyond `std::io` import stripping, or a complete
-  `Result`/`Option` error model.
+- `Result<T, E>`, `try`/fallible function lowering, `within` deadlines,
+  generators/async, user-defined generics, traits, enums, pattern matching
+  beyond `if let`, modules beyond `std::io` import stripping, or a complete
+  `Result` error model.
 - JIT, async executor, task scheduler or concurrency runtime. The optional VM
   is a scalar bytecode interpreter, not a security sandbox.
 - Complete `std::io`, filesystem, networking, crypto, GUI, audio or graphics
@@ -65,6 +70,9 @@ does. Features not listed as working are not claimed as implemented.
   lower to 64-bit double. Width-specific arithmetic is not implemented.
 - `&T`/`&mut T` parameter syntax is parsed into bootstrap borrow modes, but
   the native backend rejects borrowed native function parameters.
+- `Option<T>` has a private tagged representation in native output; it is not
+  part of any stable ABI, and Option printing/full Option equality is not
+  implemented natively.
 - The default native path is direct LLVM IR from MIR; the C backend is a
   compatibility fallback. Neither claims a stable C ABI.
 - The C runtime is built separately and is not implicitly linked into generated

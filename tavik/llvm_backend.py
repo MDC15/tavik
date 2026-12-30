@@ -30,11 +30,16 @@ from .mir import (
     LoadLocal,
     MirFunction,
     MirModule,
+    OptionIsSome,
+    OptionNone,
+    OptionSome,
+    OptionUnwrap,
     Return,
     ShapeConstruct,
     StoreLocal,
     UnaryOp,
     Unreachable,
+    option_inner,
     verify_module,
 )
 
@@ -90,6 +95,9 @@ class LLVMEmitter:
         self.abort = ir.Function(self.ir_module, ir.FunctionType(ir.VoidType(), []), "abort")
 
     def _llvm_type(self, type_name: str) -> ir.Type:
+        inner = option_inner(type_name)
+        if inner is not None:
+            return ir.LiteralStructType([self.i1, self._llvm_type(inner)])
         if type_name in self.shapes:
             return self._shape_type(type_name)
         if type_name not in _LLVM_TYPES:
@@ -312,6 +320,30 @@ class LLVMEmitter:
             value = self._load(builder, state, inst.value)
             updated = builder.insert_value(aggregate, value, index)
             self._store(builder, state, inst.dest, updated)
+            return
+        if isinstance(inst, OptionSome):
+            struct_type = self._llvm_type(inst.type_name)
+            value = self._load(builder, state, inst.value)
+            aggregate = ir.Constant(struct_type, ir.Undefined)
+            aggregate = builder.insert_value(aggregate, ir.Constant(self.i1, 1), 0)
+            aggregate = builder.insert_value(aggregate, value, 1)
+            self._store(builder, state, inst.dest, aggregate)
+            return
+        if isinstance(inst, OptionNone):
+            struct_type = self._llvm_type(inst.type_name)
+            aggregate = ir.Constant(struct_type, ir.Undefined)
+            aggregate = builder.insert_value(aggregate, ir.Constant(self.i1, 0), 0)
+            self._store(builder, state, inst.dest, aggregate)
+            return
+        if isinstance(inst, OptionIsSome):
+            aggregate = self._load(builder, state, inst.value)
+            tag = builder.extract_value(aggregate, 0)
+            self._store(builder, state, inst.dest, tag)
+            return
+        if isinstance(inst, OptionUnwrap):
+            aggregate = self._load(builder, state, inst.value)
+            payload = builder.extract_value(aggregate, 1)
+            self._store(builder, state, inst.dest, payload)
             return
         raise LLVMBackendError(f"unsupported MIR instruction {type(inst).__name__}")
 

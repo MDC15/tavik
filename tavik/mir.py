@@ -115,6 +115,33 @@ class InsertField:
     type_name: str
 
 
+@dataclass
+class OptionSome:
+    dest: str
+    value: str
+    type_name: str
+
+
+@dataclass
+class OptionNone:
+    dest: str
+    type_name: str
+
+
+@dataclass
+class OptionIsSome:
+    dest: str
+    value: str
+    type_name: str = "Bool"
+
+
+@dataclass
+class OptionUnwrap:
+    dest: str
+    value: str
+    type_name: str = ""
+
+
 # --- terminators -----------------------------------------------------------
 
 @dataclass
@@ -180,8 +207,16 @@ class MirModule:
 
 # --- verification ----------------------------------------------------------
 
+def option_inner(type_name: str) -> str | None:
+    if type_name.startswith("Option<") and type_name.endswith(">"):
+        return type_name[7:-1].strip()
+    return None
+
+
 def _result_dest(inst: Any) -> str | None:
     if isinstance(inst, (Const, LoadLocal, UnaryOp, BinaryOp, ShapeConstruct, FieldLoad, InsertField)):
+        return inst.dest
+    if isinstance(inst, (OptionSome, OptionNone, OptionIsSome, OptionUnwrap)):
         return inst.dest
     if isinstance(inst, (Call, BuiltinCall)):
         return inst.dest
@@ -219,6 +254,7 @@ def _verify_function(fn: MirFunction, function_names: set[str]) -> None:
                 raise MirError(f"MIR function '{fn.name}' defines unknown local '{dest}'")
             if isinstance(inst, Call) and inst.callee not in function_names:
                 raise MirError(f"MIR function '{fn.name}' calls unknown function '{inst.callee}'")
+            _verify_option_inst(fn, inst)
         term = block.terminator
         if term is None:
             raise MirError(f"MIR function '{fn.name}' block '{block.label}' has no terminator")
@@ -239,8 +275,33 @@ def _verify_function(fn: MirFunction, function_names: set[str]) -> None:
             raise MirError(f"MIR function '{fn.name}' has invalid terminator {type(term).__name__}")
 
 
+def _verify_option_inst(fn: MirFunction, inst: Any) -> None:
+    if isinstance(inst, OptionSome):
+        inner = option_inner(fn.locals[inst.dest].type_name)
+        if inner is None:
+            raise MirError(f"MIR option some result '{inst.dest}' must be Option<T>")
+        if fn.locals[inst.value].type_name != inner:
+            raise MirError(f"MIR option some payload type mismatch in function '{fn.name}'")
+    elif isinstance(inst, OptionNone):
+        if option_inner(fn.locals[inst.dest].type_name) is None:
+            raise MirError(f"MIR option none result '{inst.dest}' must be Option<T>")
+    elif isinstance(inst, OptionIsSome):
+        if option_inner(fn.locals[inst.value].type_name) is None:
+            raise MirError(f"MIR option tag operand '{inst.value}' must be Option<T>")
+    elif isinstance(inst, OptionUnwrap):
+        inner = option_inner(fn.locals[inst.value].type_name)
+        if inner is None:
+            raise MirError(f"MIR option unwrap operand '{inst.value}' must be Option<T>")
+        if fn.locals[inst.dest].type_name != inner:
+            raise MirError(f"MIR option unwrap result type mismatch in function '{fn.name}'")
+
+
 def _inst_operands(inst: Any) -> list[str]:
     if isinstance(inst, StoreLocal):
+        return [inst.value]
+    if isinstance(inst, OptionSome):
+        return [inst.value]
+    if isinstance(inst, (OptionIsSome, OptionUnwrap)):
         return [inst.value]
     if isinstance(inst, UnaryOp):
         return [inst.operand]
@@ -415,27 +476,29 @@ class MirLowerer:
 
     def _stmt(self, stmt: ast.Node) -> None:
         if isinstance(stmt, ast.LetStmt):
-            value = self._expr(stmt.value)
-            type_name = self._canonical_type(stmt.annotation or self._expr_type(value))
+            annotation = self._canonical_type(stmt.annotation) if stmt.annotation else None
+            value = self._expr(stmt.value, annotation)
+            type_name = self._canonical_type(annotation or self._expr_type(value))
             local = self._new_local(stmt.name, type_name, mutable=stmt.mutable)
             self.current.instructions.append(StoreLocal(local, value, type_name))
             self.scopes[-1][stmt.name] = local
             return
         if isinstance(stmt, ast.AssignStmt):
             root, path = self._place_path(stmt.target)
-            value = self._expr(stmt.value)
+            target_type = self._place_type(root, path)
+            value = self._expr(stmt.value, target_type)
             if stmt.operator != "=":
                 op = stmt.operator[0]
                 current = self._load_place(root, path)
-                target_type = self._expr_type(current)
                 result = self._temp(target_type, "assign")
                 self.current.instructions.append(BinaryOp(result, op, current, value, target_type))
                 value = result
             self._store_place(root, path, value)
             return
         if isinstance(stmt, ast.ReturnStmt):
-            value = self._expr(stmt.value) if stmt.value is not None else None
-            self._terminate(Return(value, self._canonical_type(self.decl.return_type)))
+            return_type = self._canonical_type(self.decl.return_type)
+            value = self._expr(stmt.value, return_type) if stmt.value is not None else None
+            self._terminate(Return(value, return_type))
             return
         if isinstance(stmt, ast.ExprStmt):
             self._expr_stmt(stmt.expression)
@@ -499,10 +562,42 @@ class MirLowerer:
             self.current = merge_block
 
     def _if_let_stmt(self, stmt: ast.IfLetStmt) -> None:
-        # Option<T> in MIR is represented as an aggregate; the current LLVM and C
-        # backends reject it explicitly. Lower only the control structure is not
-        # possible without a payload representation, so reject at lowering.
-        raise MirError("MIR backend does not support Option/if-let yet")
+        source = self._expr(stmt.value)
+        source_type = self._expr_type(source)
+        inner = option_inner(source_type)
+        if inner is None:
+            raise MirError(f"if let requires Option<T>, found {source_type}")
+        is_some = self._temp("Bool", "is_some")
+        self.current.instructions.append(OptionIsSome(is_some, source, "Bool"))
+        then_block = self._new_block("iflet.then")
+        else_block = self._new_block("iflet.else") if stmt.else_body is not None else None
+        merge_block = self._new_block("iflet.merge")
+        self._terminate(Branch(is_some, then_block.label, else_block.label if else_block else merge_block.label))
+        self._switch(then_block)
+        self._push_scope()
+        local = self._new_local(stmt.name, inner, mutable=False)
+        self.current.instructions.append(OptionUnwrap(local, source, inner))
+        self.scopes[-1][stmt.name] = local
+        self._stmts(stmt.then_body)
+        self._pop_scope()
+        then_falls = self.current.terminator is None
+        if then_falls:
+            self._terminate(Jump(merge_block.label))
+        if else_block is not None:
+            self._switch(else_block)
+            self._push_scope()
+            self._stmts(stmt.else_body or [])
+            self._pop_scope()
+            else_falls = self.current.terminator is None
+            if else_falls:
+                self._terminate(Jump(merge_block.label))
+        else:
+            else_falls = True
+        if then_falls or else_falls:
+            self._switch(merge_block)
+        else:
+            merge_block.terminator = Unreachable()
+            self.current = merge_block
 
     def _while_stmt(self, stmt: ast.WhileStmt) -> None:
         cond_block = self._new_block("while.cond")
@@ -570,11 +665,16 @@ class MirLowerer:
     def _expr_type(self, value: str) -> str:
         return self.locals[value].type_name
 
-    def _expr(self, node: ast.Node) -> str:
+    def _expr(self, node: ast.Node, expected: str | None = None) -> str:
         if isinstance(node, ast.Literal):
             type_name = self._canonical_type(node.type_name)
             if type_name == "None":
-                raise MirError("MIR backend does not support Option none yet")
+                expected = self._canonical_type(expected) if expected else None
+                if expected is None or option_inner(expected) is None:
+                    raise MirError("cannot infer Option type for 'none'; add an explicit Option<T> annotation")
+                dest = self._temp(expected, "none")
+                self.current.instructions.append(OptionNone(dest, expected))
+                return dest
             dest = self._temp(type_name, "const")
             if type_name == "Text":
                 self.current.instructions.append(Const(dest, str(node.value), type_name))
@@ -602,9 +702,21 @@ class MirLowerer:
             # avoid evaluating the right operand unless needed.
             if node.operator in {"and", "or"}:
                 return self._short_circuit(node)
-            left = self._expr(node.left)
-            right = self._expr(node.right)
-            result_type = self._binary_result_type(node.operator, self._expr_type(left), self._expr_type(right))
+            if node.operator in {"==", "!="}:
+                if isinstance(node.right, ast.Literal) and node.right.type_name == "None":
+                    return self._compare_none(node.left, node.operator, expected)
+                if isinstance(node.left, ast.Literal) and node.left.type_name == "None":
+                    return self._compare_none(node.right, node.operator, expected)
+            left = self._expr(node.left, expected)
+            right = self._expr(node.right, expected)
+            left_type = self._expr_type(left)
+            right_type = self._expr_type(right)
+            if option_inner(left_type) is not None or option_inner(right_type) is not None:
+                raise MirError(
+                    "MIR backend supports Option comparison against none only "
+                    f"(found {left_type} {node.operator} {right_type})"
+                )
+            result_type = self._binary_result_type(node.operator, left_type, right_type)
             dest = self._temp(result_type, "bin")
             self.current.instructions.append(BinaryOp(dest, node.operator, left, right, result_type))
             return dest
@@ -639,8 +751,23 @@ class MirLowerer:
             self.current.instructions.append(FieldLoad(dest, base, node.name, field.type_name))
             return dest
         if isinstance(node, ast.Call):
-            return self._call(node)
+            return self._call(node, expected)
         raise MirError(f"MIR lowering does not support expression {type(node).__name__}")
+
+    def _compare_none(self, other: ast.Node, operator: str, expected: str | None) -> str:
+        value = self._expr(other, expected)
+        value_type = self._expr_type(value)
+        if option_inner(value_type) is None:
+            raise MirError(f"comparison with none requires Option<T>, found {value_type}")
+        tag = self._temp("Bool", "is_some")
+        self.current.instructions.append(OptionIsSome(tag, value, "Bool"))
+        # `opt == none` is `!is_some(opt)`; `opt != none` is `is_some(opt)`.
+        should_invert = operator == "=="
+        if not should_invert:
+            return tag
+        dest = self._temp("Bool", "is_none")
+        self.current.instructions.append(UnaryOp(dest, "!", tag, "Bool"))
+        return dest
 
     def _short_circuit(self, node: ast.Binary) -> str:
         left = self._expr(node.left)
@@ -670,17 +797,19 @@ class MirLowerer:
             return "Float"
         return left
 
-    def _call(self, node: ast.Call) -> str:
+    def _call(self, node: ast.Call, expected: str | None = None) -> str:
         name = self._qualified_name(node.callee)
         if name is None:
             raise MirError("MIR backend requires direct named calls")
-        # Shape constructors are not supported yet.
         if name in self.shapes:
             return self._shape_construct(name, node)
         if name in self.functions:
             decl = self.functions[name]
             ordered = self._ordered_args(decl.params, node.arguments)
-            args = [self._expr(arg.value) for arg in ordered]
+            args = [
+                self._expr(arg.value, param.type_name)
+                for param, arg in zip(decl.params, ordered)
+            ]
             arg_types = [self._expr_type(a) for a in args]
             dest = None
             return_type = decl.return_type
@@ -688,10 +817,20 @@ class MirLowerer:
                 dest = self._temp(return_type, "call")
             self.current.instructions.append(Call(dest, name, args, arg_types, return_type))
             return dest if dest is not None else self._unit_temp()
+        if name == "some":
+            if len(node.arguments) != 1:
+                raise MirError("some expects one argument")
+            inner_expected = option_inner(self._canonical_type(expected)) if expected else None
+            value = self._expr(node.arguments[0].value, inner_expected)
+            inner_type = self._expr_type(value)
+            option_type = f"Option<{inner_type}>"
+            dest = self._temp(option_type, "some")
+            self.current.instructions.append(OptionSome(dest, value, option_type))
+            return dest
         # builtins
         arg_values = [self._expr(arg.value) for arg in node.arguments]
         arg_types = [self._expr_type(a) for a in arg_values]
-        if name in {"min", "max", "abs", "len", "print", "some", "assert"}:
+        if name in {"min", "max", "abs", "len", "print", "assert"}:
             return_type = self._builtin_return_type(name, arg_types)
             dest = None if return_type == "Unit" else self._temp(return_type, "builtin")
             self.current.instructions.append(BuiltinCall(dest, name, arg_values, arg_types, return_type))
@@ -725,7 +864,7 @@ class MirLowerer:
             arg = by_name.get(field.name)
             if arg is None:
                 raise MirError(f"shape constructor '{name}' is missing field '{field.name}'")
-            value = self._expr(arg.value)
+            value = self._expr(arg.value, field.type_name)
             field_values.append((field.name, value))
             value_by_field[field.name] = value
         dest = self._temp(name, "shape")
@@ -805,6 +944,14 @@ def _format_inst(inst: Any) -> str:
         return f"{inst.dest}: {inst.type_name} = field {inst.base}.{inst.field_name}"
     if isinstance(inst, InsertField):
         return f"{inst.dest}: {inst.type_name} = insert {inst.field_name}={inst.value} into {inst.base}"
+    if isinstance(inst, OptionSome):
+        return f"{inst.dest}: {inst.type_name} = some {inst.value}"
+    if isinstance(inst, OptionNone):
+        return f"{inst.dest}: {inst.type_name} = none"
+    if isinstance(inst, OptionIsSome):
+        return f"{inst.dest}: Bool = is_some {inst.value}"
+    if isinstance(inst, OptionUnwrap):
+        return f"{inst.dest}: {inst.type_name} = unwrap {inst.value}"
     return repr(inst)
 
 

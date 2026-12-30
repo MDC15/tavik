@@ -41,10 +41,11 @@ scope-bound borrow tokens, overlap checks for parent/child place paths, linear
 `OWNERSHIP_*` analysis is a single-function, statement-level CFG pass; it does
 not implement Rust-style region/lifetime inference, interprocedural loan
 propagation, closures, self-referential types, pinning, Send/Sync, async
-cancellation safety, or safe FFI pointer contracts. Native LLVM/C lowering
-currently accepts owned scalar/struct values only and rejects borrowed function
-parameters with an explicit backend diagnostic rather than pretending to
-preserve borrow semantics.
+cancellation safety, or safe FFI pointer contracts. Native LLVM lowering
+currently accepts owned scalar, struct and `Option<T>` values; the legacy C
+backend accepts scalars only. Both reject borrowed function parameters with an
+explicit backend diagnostic rather than pretending to preserve borrow
+semantics.
 
 No project should claim memory safety guarantees stronger than those explicitly
 validated by the 0.2 subset. Full borrow checking and lifetime inference remain

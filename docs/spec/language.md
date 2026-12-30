@@ -45,9 +45,19 @@ LLVM lowering converts operands to floating-point for `/`.
 ## Builtins
 
 Implemented builtins: `print` (via `std::io::println`/`println`), `assert(Bool)`,
-`min`, `max`, `abs`, `len(Text)`. `print` requires the `io` effect. `assert`
-aborts execution with a panic message when false. `min`/`max`/`abs` support
-integer and float operands; `len` returns an integer byte length for strings.
+`min`, `max`, `abs`, `len(Text)`, and `some(T)`. `print` requires the `io`
+effect. `assert` aborts execution with a panic message when false.
+`min`/`max`/`abs` support integer and float operands; `len` returns an integer
+byte length for strings.
+
+## Option
+
+`Option<T>` supports `some(value)`, `none` (when the expected `Option<T>` type
+is known from an annotation, return type, parameter or field), and
+`if let name = value { ... } else { ... }`. The bound value is immutable inside
+the `then` branch. `== none` and `!= none` compare the tag; general
+Option-to-Option equality and printing `Option` values are not implemented
+natively and fail with diagnostics.
 
 ## Structs
 
@@ -73,10 +83,10 @@ current LLVM backend. Structs are supported as owned values; borrowed native
 parameters (`&T`/`&mut T`) are parsed and checked but rejected by native
 lowering until pointer/lifetime lowering exists. See `docs/spec/ownership.md`.
 
-Unsupported constructs (`Option<T>`/`if let`/`try` in native lowering,
-fallible functions, `within` deadlines, async, traits, generics, enums, modules
-other than `std::io`) must fail with diagnostics rather than being silently
-miscompiled.
+Unsupported constructs (`Result<T, E>`/`try`, fallible functions, `within`
+deadlines, async, user-defined generics, traits, enums, pattern matching
+beyond `if let`, modules other than `std::io`) must fail with diagnostics rather
+than being silently miscompiled.
 
 ## Diagnostics
 
