@@ -1,0 +1,26 @@
+import std::io
+
+fn add(a: i32, b: i32) -> i32 !{} {
+    return a + b
+}
+
+fn test_arithmetic() -> Unit !{} {
+    assert(add(20, 22) == 42)
+    assert(1 / 2 == 0.5)
+    assert(min(3, 5) == 3)
+    assert(max(3, 5) == 5)
+    assert(abs(-7) == 7)
+    assert(len("tavik") == 5)
+}
+
+fn test_loop_and_branch() -> Unit !{} {
+    var i: i32 = 0
+    var sum: i32 = 0
+    while i < 5 {
+        if i % 2 == 0 {
+            sum += i
+        }
+        i += 1
+    }
+    assert(sum == 6)
+}

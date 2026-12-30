@@ -1,0 +1,5 @@
+import std::io
+
+fn main() -> Unit !{io} {
+    io::println("Hello from Tavik!")
+}

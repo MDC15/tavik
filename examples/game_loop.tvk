@@ -1,0 +1,15 @@
+import std::io
+
+fn update_position(position: f64, velocity: f64, delta_seconds: f64) -> f64 !{} {
+    return position + velocity * delta_seconds
+}
+
+fn main() -> Unit !{io} {
+    var frame: i32 = 0
+    var position: f64 = 0.0
+    while frame < 120 {
+        position = update_position(position, 120.0, 1.0 / 60.0)
+        frame += 1
+    }
+    io::println(position)
+}

@@ -1,0 +1,37 @@
+(* Tavik 0.2 executable subset. This grammar is not the full roadmap grammar. *)
+module          = { import_decl | struct_decl | function_decl } ;
+import_decl     = "import", "std::io", [newline] ;
+struct_decl     = ("struct" | "shape"), identifier, "{",
+                  { identifier, ":", type_name,
+                    ["between", expression, "and", expression], [","] }, "}" ;
+function_decl   = ["pub"], "fn", identifier, "(", [parameters], ")",
+                  ["->", return_type], [effect_clause], block ;
+parameters      = parameter, { ",", parameter } ;
+parameter       = [mode], identifier, ":", ["&" | "&mut"], type_name
+                | identifier, ":", ["&" | "&mut"], type_name ;
+mode            = "own" | "view" | "viewmut" | "share" | "inout" ;
+effect_clause   = "!", "{", [identifier, { ",", identifier }], "}" ;
+return_type     = type_name ;
+type_name       = "i32" | "i64" | "f64" | "bool" | "Unit" | "String" | "str"
+                | identifier ;
+block           = "{", { statement }, "}" ;
+statement       = let_decl | assignment | return_stmt | if_stmt | while_stmt
+                | arena_stmt | expression ;
+let_decl        = ("let" | "let mut" | "var"), identifier, [":", type_name],
+                  "=", expression ;
+assignment      = lvalue, ("=" | "+=" | "-=" | "*=" | "/="), expression ;
+return_stmt     = "return", [expression] ;
+if_stmt         = "if", expression, block, ["else", block] ;
+while_stmt      = "while", expression, block ;
+arena_stmt      = "arena", identifier, block ;
+expression      = unary | primary, { binary_operator, primary } ;
+unary           = ("-" | "!" | "not"), expression ;
+primary         = number | string | boolean | identifier | call
+                | field_access | "(", expression, ")" ;
+call            = identifier, "(", [arguments], ")" ;
+arguments       = argument, { ",", argument } ;
+argument        = [identifier, ":"], expression ;
+field_access    = primary, ".", identifier ;
+lvalue          = identifier, { ".", identifier } ;
+binary_operator = "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<="
+                | ">" | ">=" | "and" | "or" | "&&" | "||" ;

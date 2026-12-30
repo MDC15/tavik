@@ -1,0 +1,73 @@
+{
+  "workload": "while loop 2000000 iterations, sum i, print sum",
+  "runs": 5,
+  "environment": {
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "python": "3.11.18",
+    "cpu_count": 16
+  },
+  "results": [
+    {
+      "toolchain": "tavik-interpreter",
+      "status": "ok",
+      "compile_seconds": null,
+      "run_seconds_median": 9.88266,
+      "binary_bytes": null,
+      "output": "1999999000000"
+    },
+    {
+      "toolchain": "tavik-vm",
+      "status": "ok",
+      "compile_seconds": null,
+      "run_seconds_median": 5.57633,
+      "binary_bytes": null,
+      "output": "1999999000000"
+    },
+    {
+      "toolchain": "tavik-llvm-aot",
+      "status": "ok",
+      "compile_seconds": 0.8498,
+      "run_seconds_median": 0.000704,
+      "binary_bytes": 15912,
+      "output": "1999999000000"
+    },
+    {
+      "toolchain": "tavik-c-bootstrap",
+      "status": "ok",
+      "compile_seconds": 0.8408,
+      "run_seconds_median": 0.001014,
+      "binary_bytes": 15944,
+      "output": "1999999000000"
+    },
+    {
+      "toolchain": "c-clang-O2",
+      "status": "ok",
+      "compile_seconds": 0.1645,
+      "run_seconds_median": 0.001075,
+      "binary_bytes": 15912,
+      "output": "1999999000000"
+    },
+    {
+      "toolchain": "c++-g++-O2",
+      "status": "ok",
+      "compile_seconds": 0.6001,
+      "run_seconds_median": 0.001327,
+      "binary_bytes": 16304,
+      "output": "1999999000000"
+    },
+    {
+      "toolchain": "rustc-O",
+      "status": "ok",
+      "compile_seconds": 0.5629,
+      "run_seconds_median": 0.001341,
+      "binary_bytes": 4505680,
+      "output": "1999999000000"
+    },
+    {
+      "toolchain": "zig-ReleaseFast",
+      "status": "skipped",
+      "reason": "Command '['zig', 'build-exe', '/tmp/tavik-bench-kjjy0w5x/bench.zig', '-O', 'ReleaseFast', '-femit-bin=/tmp/tavik-bench-kjjy0w5x/bench_zig']' returned non-zero exit status 1."
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+[package]
+name = "tavik-workspace"
+version = "0.2.0"
+edition = "2027"
+license = "Apache-2.0"
+
+[build]
+entry = "examples/hello.tvk"
+optimization = "release"
+
+[dependencies]
+
+[features]
+default = []

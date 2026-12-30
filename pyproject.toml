@@ -1,0 +1,23 @@
+[build-system]
+requires = []
+build-backend = "tavik_build"
+backend-path = ["."]
+
+[project]
+name = "tavik-lang"
+version = "0.2.0"
+description = "Tavik language compiler and native toolchain"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0; vendored bootstrap code under MIT" }
+authors = [{ name = "Tavik contributors" }]
+classifiers = ["Development Status :: 3 - Alpha", "License :: OSI Approved :: Apache Software License", "Programming Language :: Python :: 3"]
+dependencies = [
+    "llvmlite>=0.40",
+]
+
+[project.scripts]
+tavik = "tavik.cli:main"
+
+[tool.uv]
+package = true

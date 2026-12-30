@@ -1,0 +1,10 @@
+Tavik language and toolchain
+Copyright 2026 Tavik contributors.
+
+The tavik/_core/ directory and tests/test_bootstrap_*.py contain code derived from the Phach prototype,
+Copyright (c) 2026 Phach prototype contributors, under the MIT License.
+See LICENSES/MIT-phach-bootstrap.txt. The bootstrap source has been adapted for Tavik; the MIT terms continue to apply to those derived portions.
+
+The Tavik compiler currently uses that core as a bootstrap implementation.
+The public language name, source syntax, command-line interface, manifest,
+project layout, and new runtime scaffolding are Tavik-specific work.
