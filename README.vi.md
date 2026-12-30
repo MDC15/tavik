@@ -1,32 +1,28 @@
-# Tavik — ngôn ngữ lập trình native
+# Tavik
 
-Tavik là dự án ngôn ngữ lập trình độc lập, có kiểu tĩnh, hướng tới ứng dụng
-native, hệ thống và game. Bản 0.2.0 alpha hạ cú pháp bề mặt `.tvk` qua frontend
-thành MIR có CFG và kiểu, rồi sinh trực tiếp LLVM IR bằng `llvmlite`; LLVM
-verifier kiểm tra module trước khi Clang tối ưu và liên kết thành executable.
-Native AOT là đường thực thi mặc định. Interpreter cây AST là công cụ tham
-chiếu/kiểm thử; stack bytecode VM là tùy chọn cho tập con scalar và chưa ổn định.
+Tavik là ngôn ngữ có kiểu tĩnh với toolchain biên dịch native AOT. Mã nguồn
+`.tvk` được hạ qua MIR dạng CFG có kiểu, sinh trực tiếp LLVM IR, kiểm tra bằng
+LLVM verifier, rồi để Clang tối ưu và liên kết thành executable native.
 
-**Đây là bản compiler foundation có thể chạy và kiểm thử, chưa phải Tavik 1.0
-production-ready.** Những phần đã triển khai, đang làm dở và chưa triển khai
-được ghi rõ tại [`docs/status.md`](docs/status.md); API kế hoạch không được
-quảng cáo như API đã hoạt động.
+> **Trạng thái: 0.2.0-alpha.** Đây là nền tảng compiler có thể chạy và kiểm thử,
+> chưa phải ngôn ngữ production-ready. Tập tính năng hỗ trợ, giới hạn và phần
+> chưa triển khai được ghi tại [`docs/status.md`](docs/status.md).
 
-## Cài đặt
+## Yêu cầu
 
-Yêu cầu Python 3.11+, `uv` và Clang 15+ (Clang 17+ đã kiểm thử). `llvmlite` được
-ghim trong `uv.lock` và cài bằng `uv sync --locked`.
+- Python 3.11+
+- `uv`
+- Clang 15+ (đã kiểm thử với Clang 17+)
 
-```bash
-uv venv
+`llvmlite` được ghim trong `uv.lock` và cài bằng `uv sync --locked`.
+
+## Bắt đầu nhanh
+
+```sh
 uv sync --locked
 uv run tavik --version
 uv run tavik doctor
-```
 
-Chạy thử, xem MIR/LLVM IR và build executable native:
-
-```bash
 uv run tavik check examples/hello.tvk
 uv run tavik run examples/hello.tvk
 uv run tavik run examples/hello.tvk --engine vm
@@ -36,26 +32,21 @@ uv run tavik build examples/hello.tvk -o build/hello
 ./build/hello
 ```
 
-Cài CLI dùng toàn hệ thống từ checkout local:
+Tạo và build một project:
 
-```bash
-uv tool install --from /path/to/tavik tavik-lang
-```
+```sh
+uv tool install --from . tavik-lang   # tùy chọn: cài CLI `tavik` toàn hệ thống
 
-Sau khi `~/.local/bin` (Linux/macOS) hoặc thư mục executable tương ứng của uv
-được thêm vào `PATH`, có thể chạy `tavik` trong các thư mục dự án khác.
-
-## Tạo project và chạy test ngôn ngữ
-
-```bash
-uv run tavik new my-app --path my-app
+tavik new my-app --path my-app
 cd my-app
 tavik pkg tree
 tavik build
 ./build/my-app
+```
 
-# Chạy các hàm `fn test_*()` bằng interpreter tham chiếu
-uv run tavik test tests/language_test.tvk
+Chạy các hàm `fn test_*()` bằng interpreter tham chiếu:
+
+```sh
 uv run tavik test tests/language_test.tvk --format json
 ```
 
@@ -82,38 +73,64 @@ fn main() -> Unit !{io} {
 }
 ```
 
-Tập con chạy được hiện tại gồm scalar (`i32`/`i64`/integer, `f64`/float, `bool`,
-`Unit`), chuỗi, `struct`/`shape` với value semantics và field invariant, hàm,
-`let`/`var`, gán, biểu thức, `if/else`, `while`, `return`, `assert`,
-`print`/`println` (qua `std::io`), `min`/`max`/`abs`/`len`. Backend LLVM chấp
-nhận scalar và struct theo giá trị; tham số borrow (`&T`/`&mut T`), `Option`/
-`if let`, hàm fallible, deadline và stdlib chưa hỗ trợ bị từ chối bằng
-diagnostic rõ ràng thay vì âm thầm biên dịch sai.
+Tập chạy được hiện tại gồm scalar (`i32`/`i64`/integer, `f64`/float, `bool`,
+`Unit`), chuỗi, `struct`/`shape` theo value semantics với field invariant, hàm có
+kiểu tham số/trả về và effect set rõ ràng, `let`/`var`, gán, biểu thức,
+`if`/`else`, `while`, `return`, `assert`, hợp đồng `requires`/`ensures`, và
+builtin `print`/`io::println`, `min`, `max`, `abs`, `len`.
 
-## Kiến trúc và giới hạn
+Đường LLVM native từ chối rõ ràng tham số borrow (`&T`/`&mut T`),
+`Option`/`if let`, hàm fallible, deadline và lời gọi stdlib chưa hỗ trợ thay vì
+âm thầm biên dịch sai.
 
-- **Native AOT mặc định**: `Tavik -> kiểm tra -> MIR CFG -> LLVM IR ->
-  LLVM verifier -> Clang/LLVM -> executable`. `--backend c` giữ đường hạ C
-  bootstrap cũ để so sánh tương thích.
-- **Ownership/borrow checker**: phân tích dataflow trên CFG cho move/borrow/
-  escape/partial-move/loop/branch; chưa có lifetime inference đầy đủ hay kiểm
-  tra liên thủ tục.
-- **Chưa có**: borrow parameter trong backend native, `Option`/`if let`/`try`
-  hạ native, generics/traits/enums, async runtime, package registry/dependency
-  resolver, LSP/debugger production, đầy đủ standard library, UI/GPU adapter đa
-  nền tảng, stable ABI.
-- **C runtime** (`runtime/`) là thư viện C11 build riêng (allocator, UTF-8 view,
-  hash, buffer); hiện chưa được link tự động vào executable do compiler sinh.
+## Cấu trúc dự án
 
-Không nên dùng Tavik 0.2 để xây dựng sản phẩm yêu cầu an toàn bộ nhớ hoặc ABI ổn
-định trước khi các cổng 1.0 được hoàn thành.
+- `tavik/` — CLI, frontend adapter, MIR CFG có kiểu, backend LLVM, compiler
+  driver, project manifest, stack VM tùy chọn.
+- `tavik/_core/` — lõi bootstrap vendored (MIT): parser, checker, interpreter,
+  ownership primitives và đường hạ C cũ.
+- `runtime/` — thư viện primitive C11 độc lập và test.
+- `stdlib/` — ranh giới mã nguồn standard library.
+- `docs/` — tài liệu ngôn ngữ, backend, API, nền tảng, ABI và trạng thái.
+- `examples/` — ví dụ được chạy trong CI.
+- `rfcs/` — quy trình phát triển ngôn ngữ và các quyết định thiết kế.
 
-## Kiểm thử
+## Backend và tính khả chuyển
 
-```bash
+Native AOT là đường mặc định:
+
+`Tavik source -> bootstrap AST/checks -> typed CFG MIR -> LLVM IR -> LLVM verifier -> Clang optimize/link -> executable`
+
+`--backend c` chọn đường hạ C cũ để kiểm tra tương thích và đối chiếu. LLVM chỉ
+là phụ thuộc lúc build; executable tạo ra không cần thư viện LLVM. `--target`
+được chuyển tiếp cho linker/toolchain đã cài và không được xem là hỗ trợ
+cross-platform đã kiểm chứng.
+
+Đồ họa, cửa sổ, âm thanh và nhập liệu là package nền tảng, không phải cú pháp
+ngôn ngữ; compiler và runtime lõi không phụ thuộc thư viện đa phương tiện.
+
+## Phát triển
+
+```sh
 uv run python -m unittest discover -s tests -v
+uv run python -m unittest tests.test_mir_llvm -v
 uv run python -m tavik test tests/language_test.tvk
+python -m compileall -q tavik tests
+make test
 make examples
 make test-runtime
-uv build
 ```
+
+CI chạy bộ `unittest`, `make examples` và `make test-runtime` trên Linux.
+
+## Phiên bản
+
+Trước 1.0, ngôn ngữ và manifest có thể thay đổi phá vỡ tương thích. Mã chẩn đoán
+và định dạng nguồn được đánh phiên bản; ABI chưa ổn định ở 0.2. Package dùng
+semantic versioning và commit `uv.lock`.
+
+## Giấy phép
+
+Mã Tavik mới dùng Apache-2.0. Phần bootstrap vendored trong `tavik/_core/` có
+nguồn gốc từ Phach và giữ giấy phép MIT; xem `NOTICE` và
+`LICENSES/MIT-phach-bootstrap.txt`.
