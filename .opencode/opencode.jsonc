@@ -4,12 +4,12 @@
     ".opencode/instructions/tavik-project.md"
   ],
   "permissions": [
-    { "action": "edit", "resource": "README.md", "effect": "deny" },
-    { "action": "edit", "resource": "README.vi.md", "effect": "deny" },
-    { "action": "edit", "resource": "AGENTS.md", "effect": "deny" },
-    { "action": "edit", "resource": "CHANGELOG.md", "effect": "deny" },
-    { "action": "edit", "resource": "CONTRIBUTING.md", "effect": "deny" },
-    { "action": "edit", "resource": "CODE_OF_CONDUCT.md", "effect": "deny" },
-    { "action": "edit", "resource": "SECURITY.md", "effect": "deny" }
+    { "action": "edit", "resource": "README.md", "effect": "ask" },
+    { "action": "edit", "resource": "README.vi.md", "effect": "ask" },
+    { "action": "edit", "resource": "AGENTS.md", "effect": "ask" },
+    { "action": "edit", "resource": "CHANGELOG.md", "effect": "ask" },
+    { "action": "edit", "resource": "CONTRIBUTING.md", "effect": "ask" },
+    { "action": "edit", "resource": "CODE_OF_CONDUCT.md", "effect": "ask" },
+    { "action": "edit", "resource": "SECURITY.md", "effect": "ask" }
   ]
 }

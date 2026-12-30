@@ -10,11 +10,13 @@ repository.
 
 ## Hard constraints
 
-- **Do not create, edit, append to, or delete root `.md` files**:
-  `README.md`, `README.vi.md`, `AGENTS.md`, `CHANGELOG.md`, `CONTRIBUTING.md`,
-  `CODE_OF_CONDUCT.md`, `SECURITY.md`. Also never modify them through shell
-  commands. Put project knowledge under `.opencode/`; update `docs/` only when
-  the task requires it.
+- **Protected root `.md` files**: `README.md`, `README.vi.md`, `AGENTS.md`,
+  `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`. Do not
+  create, edit, append to, or delete them unless the user explicitly requests
+  that exact file/edit in the current task. When permitted, change only the
+  requested file/content; do not make unrelated edits. Never bypass the `ask`
+  permission through shell commands. Put project knowledge under `.opencode/`;
+  update `docs/` only when the task requires it.
 - Read `docs/status.md` before claiming any feature works.
 - Preserve MIT headers/notices in `tavik/_core/` and
   `LICENSES/MIT-phach-bootstrap.txt`.

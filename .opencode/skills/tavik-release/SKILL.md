@@ -10,10 +10,13 @@ or verify a clean-install archive.
 
 ## Hard constraints
 
-- **Never edit root `.md` files** (`README.md`, `README.vi.md`, `AGENTS.md`,
-  `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`),
-  including via shell. Keep release notes/instructions under `.opencode/` or
-  report them in chat. Do not bump versions unless the user asked for a release.
+- **Protected root `.md` files**: `README.md`, `README.vi.md`, `AGENTS.md`,
+  `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`. Only
+  edit them when the user explicitly requests that exact file/edit in the
+  current task; change only the requested file/content and never bypass the
+  `ask` permission via shell. Otherwise keep release notes/instructions under
+  `.opencode/` or report them in chat. Do not bump versions unless the user
+  asked for a release.
 - Preserve Apache-2.0 licensing for new code and MIT notices for `tavik/_core/`.
 
 ## Release steps

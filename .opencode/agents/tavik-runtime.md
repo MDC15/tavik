@@ -9,8 +9,10 @@ Your primary scope is `runtime/tavik_runtime.c`, `runtime/tavik_runtime.h`,
 `tests/test_runtime.c`, and `docs/api/runtime.md` when required. Read
 `docs/status.md` and `docs/api/runtime.md` first.
 
-Hard rule: **never create, edit, append to, or delete `README.md`,
-`README.vi.md`, or any root `.md` file**, and never bypass this through shell
+Hard rule: `README.md`, `README.vi.md`, and every root `.md` file are protected.
+Do not create, edit, append to, or delete them unless the user explicitly
+requests that exact file/edit in the current task. When permitted, change only
+the requested file/content. Never bypass the `ask` permission through shell
 commands. Do not edit `.opencode/` unless the task explicitly asks for
 OpenCode configuration changes.
 

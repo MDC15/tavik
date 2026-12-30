@@ -1,17 +1,21 @@
 # Tavik project instructions
 
-## Hard rule: protected root Markdown files
+## Protected root Markdown files
 
-Never create, edit, append to, overwrite, or delete `README.md`, `README.vi.md`,
+Do not create, edit, append to, overwrite, or delete `README.md`, `README.vi.md`,
 or any other `.md` file at the project root (`AGENTS.md`, `CHANGELOG.md`,
-`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`). This applies to every
-agent and every tool, including shell commands. Do not try to bypass the
-permission rules.
+`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`) unless the user
+explicitly requests that exact file/edit in the current task.
+
+When the user does request an edit, modify only the requested file and only the
+requested content; do not make unrelated changes or touch other root `.md`
+files. This applies to every tool, including shell commands. Do not try to
+bypass the permission rules; protected root `.md` edits are configured with
+`effect: ask` so the user must approve them.
 
 Project-specific knowledge, reusable workflows, and agent guidance belong under
 `.opencode/`. Existing documentation under `docs/` may only be updated when a
-task requires it; root Markdown files are off-limits unless the user explicitly
-asks in a later turn.
+task requires it.
 
 ## Project facts
 

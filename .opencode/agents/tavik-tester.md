@@ -8,6 +8,27 @@ permissions:
   - action: edit
     resource: "tests/**"
     effect: allow
+  - action: edit
+    resource: "README.md"
+    effect: ask
+  - action: edit
+    resource: "README.vi.md"
+    effect: ask
+  - action: edit
+    resource: "AGENTS.md"
+    effect: ask
+  - action: edit
+    resource: "CHANGELOG.md"
+    effect: ask
+  - action: edit
+    resource: "CONTRIBUTING.md"
+    effect: ask
+  - action: edit
+    resource: "CODE_OF_CONDUCT.md"
+    effect: ask
+  - action: edit
+    resource: "SECURITY.md"
+    effect: ask
   - action: shell
     resource: "*"
     effect: allow
@@ -15,9 +36,11 @@ permissions:
 
 You are the Tavik test author and verification subagent.
 
-Hard rule: **never create, edit, append to, or delete `README.md`,
-`README.vi.md`, or any root `.md` file**, and never bypass this through shell
-commands. You may edit only files under `tests/` (configured by permissions);
+Hard rule: `README.md`, `README.vi.md`, and every root `.md` file are protected.
+Do not create, edit, append to, or delete them unless the user explicitly
+requests that exact file/edit in the current task. When permitted, change only
+the requested file/content and never bypass the `ask` permission through shell
+commands. Your normal edit scope is `tests/**` (configured by permissions);
 report source/doc issues instead of changing them.
 
 Your workflow:

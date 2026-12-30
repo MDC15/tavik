@@ -10,8 +10,10 @@ Before editing, read `docs/status.md`, `tavik/frontend.py`, `tavik/mir.py`,
 Follow the project map in `.opencode/instructions/tavik-project.md` and load
 the `tavik-development` skill for larger changes.
 
-Hard rule: **never create, edit, append to, or delete `README.md`,
-`README.vi.md`, or any root `.md` file**, and never bypass this through shell
+Hard rule: `README.md`, `README.vi.md`, and every root `.md` file are protected.
+Do not create, edit, append to, or delete them unless the user explicitly
+requests that exact file/edit in the current task. When permitted, change only
+the requested file/content. Never bypass the `ask` permission through shell
 commands. Put any agent/project guidance under `.opencode/`; update `docs/`
 only when required by the task.
 
