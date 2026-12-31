@@ -49,7 +49,17 @@ def _split_type_args(text: str) -> list[str]:
     parts.append(text[start:])
     return [part.strip() for part in parts if part.strip()]
 
-_TYPE_TOKEN = r"[A-Za-z_][A-Za-z0-9_]*(?:\s*<(?:[^<>]|<[^<>]*>)*>)?"
+_ATOM_TYPE = r"[A-Za-z_][A-Za-z0-9_]*"
+
+
+def _type_pattern(depth: int) -> str:
+    if depth <= 0:
+        return _ATOM_TYPE
+    inner = _type_pattern(depth - 1)
+    return _ATOM_TYPE + r"(?:\s*<\s*" + inner + r"(?:\s*,\s*" + inner + r")*\s*>)?"
+
+
+_TYPE_TOKEN = _type_pattern(4)
 
 
 def _map_type(typ: str) -> str:
@@ -64,6 +74,47 @@ def _map_type(typ: str) -> str:
         args = ", ".join(_map_type(part) for part in _split_type_args(generic.group(2)))
         return f"{name}<{args}>"
     return TYPE_MAP.get(value, value)
+
+def _normalize_path_separators(text: str) -> str:
+    """Replace `::` with `.` outside strings and line comments, preserving lines."""
+    out: list[str] = []
+    i = 0
+    length = len(text)
+    in_string = False
+    escaped = False
+    while i < length:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < length and text[i + 1] == "/":
+            end = text.find("\n", i)
+            if end < 0:
+                out.append(text[i:])
+                break
+            out.append(text[i:end])
+            i = end
+            continue
+        if ch == ":" and i + 1 < length and text[i + 1] == ":":
+            out.append(".")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
 
 def normalize(source: str) -> str:
     """Translate the Tavik core syntax into bootstrap-parser syntax."""
@@ -85,9 +136,13 @@ def normalize(source: str) -> str:
     text = "".join(stripped)
     text = text.replace("std::io::println", "print").replace("io::println", "print")
     text = text.replace("std::io::print", "print").replace("io::print", "print")
+    text = text.replace("std::io::ok", "ok").replace("io::ok", "ok")
     # Surface `println(...)` shorthand (used in the language overview) maps to
     # the same scalar print intrinsic.
     text = re.sub(r"\bprintln\s*\(", "print(", text)
+    # General path separator `::` maps to `.` in expressions/patterns so the
+    # bootstrap parser can reuse field access for qualified names.
+    text = _normalize_path_separators(text)
     # Surface syntax uses `struct`; the bootstrap core represents it as shape.
     text = re.sub(r"(?m)^(?P<indent>[ \t]*)(?:pub\s+)?struct\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
                   lambda m: f"{m.group('indent')}shape {m.group('name')}", text)
@@ -145,6 +200,22 @@ def normalize(source: str) -> str:
     text = re.sub(
         r"(shape\s+[A-Za-z_][A-Za-z0-9_]*\s*\{)([^}]*)(\})",
         replace_shape_fields,
+        text,
+        flags=re.S,
+    )
+
+    def replace_enum_payloads(match: re.Match[str]) -> str:
+        def replace_variant(variant: re.Match[str]) -> str:
+            args = ", ".join(_map_type(part) for part in _split_type_args(variant.group(2)))
+            return f"{variant.group(1)}{args}{variant.group(3)}"
+
+        body = re.sub(r"([A-Za-z_][A-Za-z0-9_]*\s*\()([^)]*)(\))", replace_variant, match.group(2))
+        header = re.sub(r"^pub[ \t]+", "", match.group(1))
+        return header + body + match.group(3)
+
+    text = re.sub(
+        r"((?:pub[ \t]+)?enum\s+[A-Za-z_][A-Za-z0-9_]*\s*\{)([^}]*)(\})",
+        replace_enum_payloads,
         text,
         flags=re.S,
     )

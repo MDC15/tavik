@@ -21,16 +21,53 @@ BORROWED_MODES = {"view", "viewmut", "share", "inout"}
 SHARED_MODES = {"view", "share"}
 EXCLUSIVE_MODES = {"viewmut", "inout"}
 BUILTINS = {
-    "min", "max", "abs", "len", "print", "some",
+    "min", "max", "abs", "len", "print", "some", "ok", "err",
     "net.get", "disk.read", "ui.submit",
 }
 
 
-def is_copy_type(type_name: str) -> bool:
+def _split_generic(type_name: str) -> tuple[str, list[str]] | None:
+    if "<" not in type_name or not type_name.endswith(">"):
+        return None
+    name, rest = type_name.split("<", 1)
+    body = rest[:-1]
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(body):
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(body[start:index].strip())
+            start = index + 1
+    parts.append(body[start:].strip())
+    return name.strip(), [part for part in parts if part]
+
+
+def is_copy_type(type_name: str, enums: dict[str, ast.EnumDecl] | None = None,
+                 _seen: set[str] | None = None) -> bool:
     if type_name in COPY_LEAVES:
         return True
-    if type_name.startswith("Option<") and type_name.endswith(">"):
-        return is_copy_type(type_name[7:-1])
+    generic = _split_generic(type_name)
+    if generic is not None:
+        name, args = generic
+        if name in {"Option", "Result"}:
+            return all(is_copy_type(arg, enums, _seen) for arg in args)
+        return False
+    if enums:
+        enum_decl = enums.get(type_name)
+        if enum_decl is not None:
+            seen = set(_seen or ())
+            if type_name in seen:
+                return False
+            seen.add(type_name)
+            return all(
+                is_copy_type(payload_type, enums, seen)
+                for variant in enum_decl.variants
+                for payload_type in variant.payload_types
+            )
     return False
 
 
@@ -85,6 +122,7 @@ class _BorrowFlowChecker:
         self.diagnostics: list[Diagnostic] = []
         self._seen: set[tuple[str, int, int]] = set()
         self.shapes: dict[str, ast.ShapeDecl] = {}
+        self.enums: dict[str, ast.EnumDecl] = {}
         self.functions: dict[str, ast.FunctionDecl] = {}
         self.display: dict[str, str] = {}
         self._counter = 0
@@ -92,6 +130,8 @@ class _BorrowFlowChecker:
         for decl in program.declarations:
             if isinstance(decl, ast.ShapeDecl):
                 self.shapes[decl.name] = decl
+            elif isinstance(decl, ast.EnumDecl):
+                self.enums[decl.name] = decl
             elif isinstance(decl, ast.FunctionDecl):
                 self.functions[decl.name] = decl
 
@@ -136,8 +176,33 @@ class _BorrowFlowChecker:
         return None
 
     def option_inner(self, type_name: str) -> str | None:
-        if type_name.startswith("Option<") and type_name.endswith(">"):
-            return type_name[7:-1]
+        generic = _split_generic(type_name)
+        if generic and generic[0] == "Option" and len(generic[1]) == 1:
+            return generic[1][0]
+        return None
+
+    def bind_inner(self, type_name: str) -> str | None:
+        inner = self.option_inner(type_name)
+        if inner is not None:
+            return inner
+        generic = _split_generic(type_name)
+        if generic and generic[0] == "Result" and len(generic[1]) == 2:
+            return generic[1][0]
+        return None
+
+    def copy_type(self, type_name: str) -> bool:
+        return is_copy_type(type_name, self.enums)
+
+    def enum_variant(self, qname: str | None) -> tuple[ast.EnumDecl, ast.EnumVariant] | None:
+        if not qname or "." not in qname:
+            return None
+        enum_name, variant_name = qname.rsplit(".", 1)
+        enum_decl = self.enums.get(enum_name)
+        if enum_decl is None:
+            return None
+        for variant in enum_decl.variants:
+            if variant.name == variant_name:
+                return enum_decl, variant
         return None
 
     def resolve_place(self, node: ast.Node, env: dict[str, Binding]) -> tuple[str | None, Binding | None]:
@@ -184,7 +249,7 @@ class _BorrowFlowChecker:
     def move_place(self, state: State, path: str, binding: Binding, node: ast.Node) -> State:
         display = self.display_place(path)
         type_name = self.place_type(path, binding)
-        if binding.borrowed and not is_copy_type(type_name):
+        if binding.borrowed and not self.copy_type(type_name):
             self.add_diag(
                 "OWNERSHIP_MOVE_BORROWED_001",
                 f"cannot move borrowed value '{binding.name}'",
@@ -221,6 +286,9 @@ class _BorrowFlowChecker:
             return "Error"
         if isinstance(node, ast.FieldAccess):
             qname = self.qualified_name(node)
+            variant = self.enum_variant(qname)
+            if variant is not None:
+                return variant[0].name
             if qname in self.shapes or qname in self.functions or qname in BUILTINS:
                 return "Error"
             base = self.static_type(node.target, env)
@@ -231,6 +299,10 @@ class _BorrowFlowChecker:
             inner = self.static_type(node.value, env)
             if node.operator in {"!", "not"}:
                 return "Bool"
+            if node.operator == "try":
+                generic = _split_generic(inner)
+                if generic and generic[0] == "Result" and len(generic[1]) == 2:
+                    return generic[1][0]
             return inner
         if isinstance(node, ast.Binary):
             left = self.static_type(node.left, env)
@@ -248,11 +320,20 @@ class _BorrowFlowChecker:
             qname = self.qualified_name(node.callee)
             if qname in self.shapes:
                 return qname
+            variant = self.enum_variant(qname)
+            if variant is not None:
+                return variant[0].name
             if qname in self.functions:
                 return self.functions[qname].return_type
             if qname == "some":
                 inner = self.static_type(node.arguments[0].value, env) if node.arguments else "Error"
                 return f"Option<{inner}>"
+            if qname == "ok":
+                inner = self.static_type(node.arguments[0].value, env) if node.arguments else "Error"
+                return f"Result<{inner}, Unknown>"
+            if qname == "err":
+                inner = self.static_type(node.arguments[0].value, env) if node.arguments else "Error"
+                return f"Result<Unknown, {inner}>"
             if qname in {"min", "max", "abs"}:
                 return self.static_type(node.arguments[0].value, env) if node.arguments else "Error"
             if qname == "len":
@@ -276,6 +357,9 @@ class _BorrowFlowChecker:
                 if node.value in self.shapes:
                     return f"ShapeType:{node.value}", state
                 return "Error", state
+            variant = self.enum_variant(self.qualified_name(node))
+            if variant is not None:
+                return variant[0].name, state
             base_type, state = self.eval_expr(node.target, env, state)
             if base_type.startswith("ShapeType:"):
                 base_type = base_type.split(":", 1)[1]
@@ -284,6 +368,10 @@ class _BorrowFlowChecker:
             inner, state = self.eval_expr(node.value, env, state)
             if node.operator in {"!", "not"}:
                 return "Bool", state
+            if node.operator == "try":
+                generic = _split_generic(inner)
+                if generic and generic[0] == "Result" and len(generic[1]) == 2:
+                    return generic[1][0], state
             return inner, state
         if isinstance(node, ast.Binary):
             left, state = self.eval_expr(node.left, env, state)
@@ -309,6 +397,22 @@ class _BorrowFlowChecker:
         qname = self.qualified_name(node.callee)
         if qname in self.shapes:
             return self.eval_shape_ctor(qname, node, env, state)
+        variant = self.enum_variant(qname)
+        if variant is not None:
+            enum_decl, variant_decl = variant
+            for index, arg in enumerate(node.arguments):
+                if index >= len(variant_decl.payload_types):
+                    _, state = self.eval_expr(arg.value, env, state)
+                    continue
+                payload_type = variant_decl.payload_types[index]
+                if not self.copy_type(payload_type):
+                    path, binding = self.resolve_place(arg.value, env)
+                    if path is not None and binding is not None:
+                        self.check_read(state, path, arg.value)
+                        state = self.move_place(state, path, binding, arg.value)
+                        continue
+                _, state = self.eval_expr(arg.value, env, state)
+            return enum_decl.name, state
         if qname in self.functions:
             decl = self.functions[qname]
             state = self.process_call_args(decl.params, node.arguments, env, state)
@@ -316,6 +420,17 @@ class _BorrowFlowChecker:
         if qname in BUILTINS:
             types: list[str] = []
             for arg in node.arguments:
+                if qname in {"some", "ok", "err"}:
+                    path, binding = self.resolve_place(arg.value, env)
+                    if path is not None and binding is not None:
+                        self.check_read(state, path, arg.value)
+                        arg_type = self.place_type(path, binding)
+                        if not self.copy_type(arg_type):
+                            state = self.move_place(state, path, binding, arg.value)
+                    else:
+                        arg_type, state = self.eval_expr(arg.value, env, state)
+                    types.append(arg_type)
+                    continue
                 arg_type, state = self.eval_expr(arg.value, env, state)
                 types.append(arg_type)
             if qname in {"min", "max", "abs"}:
@@ -324,6 +439,10 @@ class _BorrowFlowChecker:
                 return "Int", state
             if qname == "some":
                 return f"Option<{types[0] if types else 'Error'}>", state
+            if qname == "ok":
+                return f"Result<{types[0] if types else 'Error'}, Unknown>", state
+            if qname == "err":
+                return f"Result<Unknown, {types[0] if types else 'Error'}>", state
             if qname in {"print", "ui.submit"}:
                 return "Unit", state
             if qname in {"net.get", "disk.read"}:
@@ -343,7 +462,7 @@ class _BorrowFlowChecker:
         for arg in node.arguments:
             field_decl = fields.get(arg.name) if arg.name else None
             field_type = field_decl.type_name if field_decl else None
-            if field_type is not None and not is_copy_type(field_type):
+            if field_type is not None and not self.copy_type(field_type):
                 path, binding = self.resolve_place(arg.value, env)
                 if path is not None and binding is not None:
                     self.check_read(state, path, arg.value)
@@ -397,7 +516,7 @@ class _BorrowFlowChecker:
                     )
 
         own_entries = [entry for entry in place_entries
-                       if entry[0].mode == "own" and not is_copy_type(entry[4])]
+                       if entry[0].mode == "own" and not self.copy_type(entry[4])]
         for param, arg, path, binding, ptype in own_entries:
             for borrow_param, borrow_arg, borrow_path, _bb, _bt in borrow_entries:
                 if overlaps(path, borrow_path):
@@ -419,7 +538,7 @@ class _BorrowFlowChecker:
                 if path is not None and binding is not None:
                     ptype = self.place_type(path, binding)
                     self.check_read(state, path, arg.value)
-                    if not is_copy_type(ptype):
+                    if not self.copy_type(ptype):
                         state = self.move_place(state, path, binding, arg.value)
                 else:
                     _, state = self.eval_expr(arg.value, env, state)
@@ -486,7 +605,7 @@ class _BorrowFlowChecker:
         if path is not None and binding is not None:
             value_type = self.place_type(path, binding)
             self.check_read(state, path, stmt.value)
-            if not is_copy_type(value_type):
+            if not self.copy_type(value_type):
                 state = self.move_place(state, path, binding, stmt.value)
         else:
             _, state = self.eval_expr(stmt.value, env, state)
@@ -533,7 +652,7 @@ class _BorrowFlowChecker:
         if value_path is not None and value_binding is not None:
             value_type = self.place_type(value_path, value_binding)
             self.check_read(state, value_path, stmt.value)
-            if not is_copy_type(value_type) and value_path != path:
+            if not self.copy_type(value_type) and value_path != path:
                 state = self.move_place(state, value_path, value_binding, stmt.value)
         else:
             _, state = self.eval_expr(stmt.value, env, state)
@@ -549,7 +668,7 @@ class _BorrowFlowChecker:
             return state
         path, binding = self.resolve_place(stmt.value, env)
         value_type, state = self.eval_expr(stmt.value, env, state)
-        if path is not None and binding is not None and binding.borrowed and not is_copy_type(value_type):
+        if path is not None and binding is not None and binding.borrowed and not self.copy_type(value_type):
             self.add_diag(
                 "OWNERSHIP_BORROW_ESCAPE_001",
                 f"borrowed value '{binding.name}' cannot escape through a return",
@@ -618,7 +737,7 @@ class _BorrowFlowChecker:
         if isinstance(stmt, ast.IfLetStmt):
             eval_id = self.new_node("iflet", stmt, env)
             self.connect(preds, eval_id)
-            inner = self.option_inner(self.static_type(stmt.value, env)) or "Error"
+            inner = self.bind_inner(self.static_type(stmt.value, env)) or "Error"
             then_env = dict(env)
             pattern_binding = Binding(self.new_key(stmt.name), stmt.name, inner, False, "view")
             then_env[stmt.name] = pattern_binding
@@ -632,6 +751,31 @@ class _BorrowFlowChecker:
             for exit_id in then_exits + else_exits:
                 if exit_id not in exits:
                     exits.append(exit_id)
+            return exits
+        if isinstance(stmt, ast.MatchStmt):
+            match_id = self.new_node("match", stmt, env)
+            self.connect(preds, match_id)
+            value_type = self.static_type(stmt.value, env)
+            enum_decl = self.enums.get(value_type)
+            exits: list[int] = []
+            for arm in stmt.arms:
+                arm_env = dict(env)
+                pattern = arm.pattern
+                if enum_decl is not None and pattern.variant is not None:
+                    variant = next((v for v in enum_decl.variants if v.name == pattern.variant), None)
+                    if variant is not None:
+                        for index, binding_name in enumerate(pattern.bindings):
+                            if index < len(variant.payload_types):
+                                key = self.new_key(binding_name)
+                                arm_env[binding_name] = Binding(
+                                    key, binding_name, variant.payload_types[index], False, "view"
+                                )
+                arm_exits = self.compile_block(arm.body, arm_env, [match_id])
+                for exit_id in arm_exits:
+                    if exit_id not in exits:
+                        exits.append(exit_id)
+            # A wildcard/exhaustive match always continues; if all arms diverge,
+            # there is no successor.
             return exits
         if isinstance(stmt, ast.WhileStmt):
             cond_id = self.new_node("cond", stmt.condition, env)
@@ -652,6 +796,9 @@ class _BorrowFlowChecker:
             _, state = self.eval_expr(node.payload, node.env, state)
             return state
         if node.kind == "iflet":
+            _, state = self.eval_expr(node.payload.value, node.env, state)
+            return state
+        if node.kind == "match":
             _, state = self.eval_expr(node.payload.value, node.env, state)
             return state
         if node.kind == "let":

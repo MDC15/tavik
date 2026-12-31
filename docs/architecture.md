@@ -3,10 +3,11 @@
 ## Frontend
 
 `tavik/frontend.py` accepts the documented executable source subset (including
-`struct` and `shape` declarations, scalar/string types, structs, control flow,
-and `print`/`assert` builtins) and adapts it to the bootstrap parser/semantic
-core. Only `std::io` imports are accepted. Line counts are preserved for
-diagnostics; columns after transformed function headers may be approximate.
+`struct`/`shape` and `enum` declarations, `Option<T>`/`Result<T, E>` generic
+types, scalar/string types, control flow, `match`, and `print`/`assert`
+builtins) and adapts it to the bootstrap parser/semantic core. Only `std::io`
+imports are accepted. Line counts are preserved for diagnostics; columns after
+transformed function headers may be approximate.
 
 ## Semantic core and MIR
 
@@ -29,8 +30,12 @@ The default driver performs:
 MIR and `llvmlite.binding` to run LLVM's verifier. Clang is invoked only as the
 LLVM optimizer/linker driver; no C source is generated on this path. Current
 LLVM lowering supports scalar values, strings, structs by value,
-`Option<T>`/`if let`, control flow, contracts/asserts and builtins; borrowed
-parameters, fallible functions, `Result` and deadlines are rejected explicitly.
+`Option<T>`/`if let`, `Result<T, E>`/`ok`/`err`/`try` with `if let`,
+enums/exhaustive `match`, control flow, contracts/asserts and builtins.
+Borrowed parameters, declared `fails` functions, deadlines, async, recursive
+enum layouts, and printing/equality for Option/Result/enum aggregates are
+rejected explicitly. The legacy C path additionally rejects enum declarations
+and `Option`/`Result` types.
 
 `--backend c` selects the legacy bootstrap path
 (`MIR/legacy C lowering -> Clang/LLVM`) for compatibility and differential

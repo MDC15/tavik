@@ -306,6 +306,208 @@ fn main() -> Unit !{io} {
                 build_native(print_source, Path(tmp) / "badprint", file="badprint.tvk")
 
 
+class EnumResultLoweringTests(unittest.TestCase):
+    ENUM_RESULT_SOURCE = """
+import std::io
+
+enum Outcome {
+    Passed(i32),
+    Failed(Text),
+    Empty,
+}
+
+fn checked_sub(a: i32, b: i32) -> Result<i32, Text> !{} {
+    if a < b { return err("negative") }
+    return ok(a - b)
+}
+
+fn use_sub(a: i32, b: i32) -> Result<i32, Text> !{} {
+    let value: i32 = try checked_sub(a, b)
+    return ok(value + 1)
+}
+
+fn parse_option(flag: bool) -> Result<Option<i32>, Text> !{} {
+    if flag { return ok(some(9)) }
+    return ok(none)
+}
+
+fn nested(flag: bool) -> Result<i32, Text> !{} {
+    let inner: Option<i32> = try parse_option(flag)
+    if let value = inner { return ok(value + 1) }
+    return err("missing")
+}
+
+fn render(outcome: Outcome) -> i32 !{io} {
+    match outcome {
+        Outcome::Passed(value) => { return value }
+        Outcome::Failed(message) => { io::println(message) }
+        Outcome::Empty => { return -1 }
+    }
+    return 0
+}
+
+fn main() -> Unit !{io} {
+    let first: Result<i32, Text> = use_sub(10, 5)
+    if let value = first { io::println(value) } else { io::println("error") }
+    let second: Result<i32, Text> = use_sub(1, 5)
+    if let value = second { io::println(value) } else { io::println("negative") }
+    let third: Result<i32, Text> = nested(true)
+    if let value = third { io::println(value) } else { io::println("missing") }
+    let fourth: Result<i32, Text> = nested(false)
+    if let value = fourth { io::println(value) } else { io::println("missing") }
+    io::println(render(Outcome::Passed(7)))
+    io::println(render(Outcome::Failed("failed")))
+    io::println(render(Outcome::Empty))
+}
+"""
+
+    def test_mir_lowers_enum_match_result_try(self):
+        module = lower(self.ENUM_RESULT_SOURCE)
+        verify_module(module)
+        text = format_mir(module)
+        self.assertIn("= enum Outcome.Passed(", text)
+        self.assertIn("= enum_tag ", text)
+        self.assertIn("= enum_payload ", text)
+        self.assertIn("match.test", text)
+        self.assertIn("= ok ", text)
+        self.assertIn("= err ", text)
+        self.assertIn("= is_ok ", text)
+        self.assertIn("= unwrap_ok ", text)
+        self.assertIn("= unwrap_err ", text)
+        self.assertIn("try.err", text)
+
+    def test_native_enum_result_try_matches_interpreter(self):
+        checked = compile_source(self.ENUM_RESULT_SOURCE, "enum_result.tvk")
+        self.assertFalse([d for d in checked.diagnostics if d.severity == "error"])
+        interp_out: list[str] = []
+        Interpreter(checked.program, output=interp_out.append).run()
+        self.assertEqual(
+            interp_out,
+            ["6", "negative", "10", "missing", "7", "failed", "0", "-1"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = build_native(self.ENUM_RESULT_SOURCE, Path(tmp) / "enum_result", file="enum_result.tvk")
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip().splitlines(), interp_out)
+
+    def test_enum_and_result_diagnostics_are_explicit(self):
+        checker_cases = {
+            "non_exhaustive": (
+                "enum Color { Red, Blue }\n"
+                "fn f(color: Color) -> Int !{} {\n"
+                "    match color { Color::Red => { return 1 } }\n"
+                "}\n",
+                "MATCH_NON_EXHAUSTIVE_001",
+            ),
+            "unknown_variant": (
+                "enum Color { Red }\n"
+                "fn f(color: Color) -> Int !{} {\n"
+                "    match color { Color::Green => { return 1 } }\n"
+                "}\n",
+                "MATCH_VARIANT_001",
+            ),
+            "arity": (
+                "enum Pair { P(Int, Int) }\n"
+                "fn f() -> Pair !{} { return Pair::P(1) }\n",
+                "ENUM_VARIANT_ARITY_001",
+            ),
+            "payload_type": (
+                "enum Pair { P(Int, Int) }\n"
+                "fn f() -> Pair !{} { return Pair::P(1, \"x\") }\n",
+                "TYPE_ARGUMENT_001",
+            ),
+            "try_error_type": (
+                "fn a() -> Result<Int, Text> !{} { return err(\"x\") }\n"
+                "fn b() -> Result<Int, Int> !{} { return ok(try a()) }\n",
+                "ERROR_TRY_ERROR_001",
+            ),
+            "duplicate_enum_variant": (
+                "enum Color { Red, Red }\n"
+                "fn main() -> Unit !{} {}\n",
+                "ENUM_VARIANT_DUPLICATE_001",
+            ),
+            "empty_enum": (
+                "enum Empty {}\n"
+                "fn main() -> Unit !{} {}\n",
+                "ENUM_EMPTY_001",
+            ),
+            "duplicate_match_arm": (
+                "enum Color { Red, Blue }\n"
+                "fn f(color: Color) -> Int !{} {\n"
+                "    match color {\n"
+                "        Color::Red => { return 1 }\n"
+                "        Color::Red => { return 2 }\n"
+                "        Color::Blue => { return 3 }\n"
+                "    }\n"
+                "}\n",
+                "MATCH_DUPLICATE_001",
+            ),
+            "match_binding_arity": (
+                "enum Maybe { Value(Int) }\n"
+                "fn f(value: Maybe) -> Int !{} {\n"
+                "    match value { Maybe::Value => { return 0 } }\n"
+                "}\n",
+                "MATCH_BINDING_ARITY_001",
+            ),
+            "match_wrong_enum": (
+                "enum Color { Red }\n"
+                "enum Shape { Point }\n"
+                "fn f(color: Color) -> Int !{} {\n"
+                "    match color { Shape::Point => { return 0 } }\n"
+                "}\n",
+                "MATCH_ENUM_001",
+            ),
+            "match_unreachable": (
+                "enum Color { Red, Blue }\n"
+                "fn f(color: Color) -> Int !{} {\n"
+                "    match color {\n"
+                "        _ => { return 0 }\n"
+                "        Color::Red => { return 1 }\n"
+                "    }\n"
+                "}\n",
+                "MATCH_UNREACHABLE_001",
+            ),
+        }
+        for name, (source, code) in checker_cases.items():
+            result = compile_source(source, name + ".tvk")
+            self.assertIn(code, [d.code for d in result.diagnostics if d.severity == "error"], name)
+
+        build_cases = {
+            "try_outside_result": (
+                "fn f() -> Int !{} { return try 5 }\n",
+                "try requires the enclosing function to return Result<T, E>",
+            ),
+            "unannotated_ok": (
+                "fn main() -> Unit !{} {\n    let value = ok(1)\n}\n",
+                "cannot infer Result type for 'ok'",
+            ),
+            "enum_equality": (
+                "enum Color { Red, Blue }\n"
+                "fn f(color: Color) -> Bool !{} { return color == Color::Red }\n",
+                "equality only on scalar values",
+            ),
+            "print_result": (
+                "import std::io\n"
+                "fn main() -> Unit !{io} {\n    let value: Result<Int, Text> = ok(1)\n"
+                "    io::println(value)\n}\n",
+                "print does not support type 'Result<Int, Text>'",
+            ),
+        }
+        for name, (source, message) in build_cases.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ToolchainError, message, msg=name):
+                    build_native(source, Path(tmp) / "bad", file=name + ".tvk")
+
+    def test_legacy_c_backend_rejects_enum_and_result(self):
+        enum_source = "enum Color { Red, Blue }\nfn main() -> Unit !{} {}\n"
+        result_source = "fn f() -> Result<Int, Text> !{} { return ok(1) }\nfn main() -> Unit !{} {}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ToolchainError, "native C backend does not yet lower enum"):
+                build_native(enum_source, Path(tmp) / "c_enum", file="c_enum.tvk", backend="c")
+            with self.assertRaisesRegex(ToolchainError, "native C backend does not support type 'Result"):
+                build_native(result_source, Path(tmp) / "c_result", file="c_result.tvk", backend="c")
+
+
 class EmitCliTests(unittest.TestCase):
     def test_emit_mir_cli_is_deterministic(self):
         args = [sys.executable, "-m", "tavik", "emit", "mir", str(ROOT / "examples/hello.tvk")]

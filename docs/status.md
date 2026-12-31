@@ -15,6 +15,18 @@ does. Features not listed as working are not claimed as implemented.
   and native LLVM backend. Unannotated `none`, Option-to-Option equality,
   printing `Option` values, and the legacy `--backend c` path reject `Option`
   with explicit diagnostics.
+- `Result<T, E>` values (`ok(value)`, `err(error)`, `try` propagation in
+  functions returning `Result<T, E>`, and `if let` on the `ok` payload) in the
+  checker, reference interpreter, MIR and native LLVM backend. Result
+  constructors require a contextual `Result<T, E>` type in the native/MIR
+  path, and mismatch or uninferred error types fail with diagnostics.
+- `enum` declarations with payload variants, `Enum.Variant`/`Enum.Variant(...)`
+  construction, and exhaustive `match` statements over variants (including `_`
+  wildcard, payload binding patterns, duplicate/unreachable/non-exhaustive
+  diagnostics) in the checker, reference interpreter, MIR and native LLVM
+  backend. Printing/equality for enum values, recursive enum layouts in native
+  output, and the legacy `--backend c` path reject enums with explicit
+  diagnostics.
 - Function declarations with explicit scalar/struct parameter and return types
   and effect sets; named or positional arguments.
 - `let`/`let mut`/`var`, assignment and compound assignment, arithmetic and
@@ -47,10 +59,11 @@ does. Features not listed as working are not claimed as implemented.
 - Borrowed parameters (`&T`, `&mut T`, `view`, `viewmut`, `inout`) in the
   native LLVM/C backends; full lifetime inference, polonius-style loan analysis,
   closures capturing references, and async cancellation safety.
-- `Result<T, E>`, `try`/fallible function lowering, `within` deadlines,
-  generators/async, user-defined generics, traits, enums, pattern matching
-  beyond `if let`, modules beyond `std::io` import stripping, or a complete
-  `Result` error model.
+- `within` deadlines, declared `fails`/host-capability fallible calls in the
+  native LLVM path, generators/async, user-defined generics, traits, pattern
+  matching beyond variant/wildcard matches and `if let` (literals, tuples,
+  nested constructors, guards), modules beyond `std::io` import stripping, or
+  a complete host `Result` error model.
 - JIT, async executor, task scheduler or concurrency runtime. The optional VM
   is a scalar bytecode interpreter, not a security sandbox.
 - Complete `std::io`, filesystem, networking, crypto, GUI, audio or graphics
@@ -70,9 +83,13 @@ does. Features not listed as working are not claimed as implemented.
   lower to 64-bit double. Width-specific arithmetic is not implemented.
 - `&T`/`&mut T` parameter syntax is parsed into bootstrap borrow modes, but
   the native backend rejects borrowed native function parameters.
-- `Option<T>` has a private tagged representation in native output; it is not
-  part of any stable ABI, and Option printing/full Option equality is not
-  implemented natively.
+- `Option<T>`, `Result<T, E>` and enums have private tagged/flattened
+  representations in native output; they are not part of any stable ABI.
+  Option/Result/enum printing and non-scalar equality are not implemented
+  natively. `match` is a statement over enum variants/wildcards only, and
+  pattern bindings are immutable. `try` propagates `Result` values between
+  functions; declared `fails` clauses and host capability errors remain
+  separate checker-only features rejected by native lowering.
 - The default native path is direct LLVM IR from MIR; the C backend is a
   compatibility fallback. Neither claims a stable C ABI.
 - The C runtime is built separately and is not implicitly linked into generated

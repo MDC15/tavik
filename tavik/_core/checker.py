@@ -13,6 +13,8 @@ BUILTINS: dict[str, dict[str, Any]] = {
     "print": {"params": ["T"], "return": "Unit", "effects": {"io"}, "fails": set()},
     "assert": {"params": ["Bool"], "return": "Unit", "effects": set(), "fails": set()},
     "some": {"params": ["T"], "return": "Option<T>", "effects": set(), "fails": set()},
+    "ok": {"params": ["T"], "return": "Result<T, Unknown>", "effects": set(), "fails": set()},
+    "err": {"params": ["T"], "return": "Result<Unknown, T>", "effects": set(), "fails": set()},
     "net.get": {"params": ["Text"], "return": "Text", "effects": {"net"}, "fails": {"NetworkError"}},
     "disk.read": {"params": ["Text"], "return": "Text", "effects": {"disk"}, "fails": {"IoError"}},
     "ui.submit": {"params": ["T"], "return": "Unit", "effects": {"ui"}, "fails": set()},
@@ -20,6 +22,32 @@ BUILTINS: dict[str, dict[str, Any]] = {
 
 NUMERIC = {"Int", "Float", "Duration", "Bytes", "Length", "Frequency", "Percent"}
 DIMENSION_TYPES = {"Duration", "Bytes", "Length", "Frequency", "Percent"}
+
+
+def split_type_args(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(text):
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:index].strip())
+            start = index + 1
+    parts.append(text[start:].strip())
+    return [part for part in parts if part]
+
+
+def parse_generic_type(type_name: str) -> tuple[str, list[str]] | None:
+    if "<" not in type_name or not type_name.endswith(">"):
+        return None
+    name, rest = type_name.split("<", 1)
+    return name.strip(), split_type_args(rest[:-1])
+
+
+
 
 @dataclass
 class VarInfo:
@@ -43,6 +71,7 @@ class TypeChecker:
         self.file = file
         self.diagnostics: list[Diagnostic] = []
         self.shapes: dict[str, ast.ShapeDecl] = {}
+        self.enums: dict[str, ast.EnumDecl] = {}
         self.functions: dict[str, FunctionInfo] = {}
         self.scopes: list[dict[str, VarInfo]] = []
         self.current_fn: FunctionInfo | None = None
@@ -91,11 +120,15 @@ class TypeChecker:
             self.node_ids = {}
         for decl in self.program.declarations:
             if isinstance(decl, ast.ShapeDecl):
-                if decl.name in self.shapes or decl.name in self.functions:
+                if decl.name in self.shapes or decl.name in self.enums or decl.name in self.functions:
                     self.add_diag("DECL_DUPLICATE_001", f"duplicate declaration '{decl.name}'", decl)
                 self.shapes[decl.name] = decl
+            elif isinstance(decl, ast.EnumDecl):
+                if decl.name in self.shapes or decl.name in self.enums or decl.name in self.functions:
+                    self.add_diag("DECL_DUPLICATE_001", f"duplicate declaration '{decl.name}'", decl)
+                self.enums[decl.name] = decl
             elif isinstance(decl, ast.FunctionDecl):
-                if decl.name in self.shapes or decl.name in self.functions:
+                if decl.name in self.shapes or decl.name in self.enums or decl.name in self.functions:
                     self.add_diag("DECL_DUPLICATE_001", f"duplicate declaration '{decl.name}'", decl)
                 self.functions[decl.name] = FunctionInfo(decl)
         for shape in self.shapes.values():
@@ -106,6 +139,17 @@ class TypeChecker:
                 seen_fields.add(field_decl.name)
                 if not self.valid_type(field_decl.type_name):
                     self.add_diag("TYPE_UNKNOWN_001", f"unknown type '{field_decl.type_name}'", field_decl)
+        for enum_decl in self.enums.values():
+            if not enum_decl.variants:
+                self.add_diag("ENUM_EMPTY_001", f"enum '{enum_decl.name}' must declare at least one variant", enum_decl)
+            seen_variants: set[str] = set()
+            for variant in enum_decl.variants:
+                if variant.name in seen_variants:
+                    self.add_diag("ENUM_VARIANT_DUPLICATE_001", f"duplicate variant '{variant.name}' in enum {enum_decl.name}", variant)
+                seen_variants.add(variant.name)
+                for payload_type in variant.payload_types:
+                    if not self.valid_type(payload_type):
+                        self.add_diag("TYPE_UNKNOWN_001", f"unknown type '{payload_type}'", variant)
         for info in self.functions.values():
             self.check_function(info)
         self._compute_transitive_effects()
@@ -174,7 +218,30 @@ class TypeChecker:
             if isinstance(stmt, ast.IfLetStmt) and stmt.else_body is not None:
                 if self.block_always_returns(stmt.then_body) and self.block_always_returns(stmt.else_body):
                     return True
+            if isinstance(stmt, ast.MatchStmt) and stmt.arms:
+                value_type = self.infer_for_analysis(stmt.value)
+                enum_decl = self.enums.get(value_type)
+                exhaustive = False
+                seen: set[str] = set()
+                has_wildcard = False
+                for arm in stmt.arms:
+                    if arm.pattern.variant is None:
+                        has_wildcard = True
+                    else:
+                        seen.add(arm.pattern.variant)
+                if enum_decl is not None:
+                    exhaustive = has_wildcard or seen >= {v.name for v in enum_decl.variants}
+                if exhaustive and all(self.block_always_returns(arm.body) for arm in stmt.arms):
+                    return True
         return False
+
+    def infer_for_analysis(self, node: ast.Node) -> str:
+        # Non-mutating type probe for control-flow analysis; suppress diagnostics.
+        saved = list(self.diagnostics)
+        try:
+            return self.infer(node)
+        finally:
+            self.diagnostics = saved
 
     def check_block(self, statements: list[ast.Node], new_scope: bool = True):
         if new_scope: self.push()
@@ -224,9 +291,9 @@ class TypeChecker:
                     self.moved_variables = before_moves | then_moves
             elif isinstance(stmt, ast.IfLetStmt):
                 source_type = self.infer(stmt.value)
-                inner = self.option_inner(source_type)
+                inner = self.bind_inner(source_type)
                 if inner is None:
-                    self.add_diag("TYPE_OPTION_001", f"if let requires Option<T>, found {source_type}", stmt.value)
+                    self.add_diag("TYPE_OPTION_001", f"if let requires Option<T> or Result<T, E>, found {source_type}", stmt.value)
                     inner = "Error"
                 before_moves = set(self.moved_variables)
                 self.push(); self.define(stmt.name, VarInfo(inner, mutable=False, mode="view"), stmt)
@@ -238,6 +305,8 @@ class TypeChecker:
                     self.moved_variables |= then_moves
                 else:
                     self.moved_variables = before_moves | then_moves
+            elif isinstance(stmt, ast.MatchStmt):
+                self.check_match(stmt)
             elif isinstance(stmt, ast.ReturnStmt):
                 if stmt.value is not None:
                     place = self.place_path(stmt.value)
@@ -259,18 +328,108 @@ class TypeChecker:
     def valid_type(self, t: str) -> bool:
         if t in {"Bool", "Int", "Float", "Text", "Unit", "Duration", "Bytes", "Length", "Frequency", "Percent", "Vec2", "Error"}:
             return True
-        if t.startswith("Option<") and t.endswith(">"):
-            return self.valid_type(t[7:-1])
-        return t in self.shapes
+        generic = parse_generic_type(t)
+        if generic is not None:
+            name, args = generic
+            if name == "Option":
+                return len(args) == 1 and self.valid_type(args[0])
+            if name == "Result":
+                return len(args) == 2 and all(self.valid_type(arg) for arg in args)
+            return False
+        return t in self.shapes or t in self.enums
 
     def option_inner(self, t: str) -> str | None:
-        return t[7:-1] if t.startswith("Option<") and t.endswith(">") else None
+        generic = parse_generic_type(t)
+        if generic and generic[0] == "Option" and len(generic[1]) == 1:
+            return generic[1][0]
+        return None
+
+    def result_types(self, t: str) -> tuple[str, str] | None:
+        generic = parse_generic_type(t)
+        if generic and generic[0] == "Result" and len(generic[1]) == 2:
+            return generic[1][0], generic[1][1]
+        return None
+
+    def bind_inner(self, t: str) -> str | None:
+        inner = self.option_inner(t)
+        if inner is not None:
+            return inner
+        result = self.result_types(t)
+        return result[0] if result is not None else None
+
+    def _type_arg_assignable(self, actual: str, expected: str) -> bool:
+        if actual == "Unknown" or expected == "Unknown":
+            return True
+        return self.assignable(actual, expected)
 
     def assignable(self, actual: str, expected: str) -> bool:
         if actual == "Error" or expected == "Error": return True
         if actual == expected: return True
-        if actual == "None" and expected.startswith("Option<"): return True
+        if actual == "None" and self.option_inner(expected) is not None: return True
+        actual_generic = parse_generic_type(actual)
+        expected_generic = parse_generic_type(expected)
+        if actual_generic and expected_generic and actual_generic[0] == expected_generic[0]:
+            name, actual_args = actual_generic
+            _, expected_args = expected_generic
+            if len(actual_args) == len(expected_args) and name in {"Option", "Result"}:
+                return all(self._type_arg_assignable(a, e) for a, e in zip(actual_args, expected_args))
         return False
+
+    def check_match(self, stmt: ast.MatchStmt):
+        value_type = self.infer(stmt.value)
+        enum_decl = self.enums.get(value_type)
+        if enum_decl is None:
+            self.add_diag("MATCH_TYPE_001", f"match requires an enum value, found {value_type}", stmt.value)
+        variants = {v.name: v for v in enum_decl.variants} if enum_decl else {}
+        seen: set[str] = set()
+        wildcard_seen = False
+        before_moves = set(self.moved_variables)
+        merged_moves: set[str] = set()
+        for arm in stmt.arms:
+            pattern = arm.pattern
+            self.moved_variables = set(before_moves)
+            self.push()
+            if pattern.variant is None:
+                if wildcard_seen:
+                    self.add_diag("MATCH_DUPLICATE_001", "duplicate wildcard match arm", pattern)
+                wildcard_seen = True
+            else:
+                if enum_decl is not None and pattern.enum_name != enum_decl.name:
+                    self.add_diag("MATCH_ENUM_001",
+                                  f"pattern enum '{pattern.enum_name}' does not match value enum '{enum_decl.name}'",
+                                  pattern)
+                variant = variants.get(pattern.variant or "")
+                if enum_decl is not None and variant is None:
+                    self.add_diag("MATCH_VARIANT_001",
+                                  f"enum '{enum_decl.name}' has no variant '{pattern.variant}'", pattern)
+                elif variant is not None:
+                    if pattern.variant in seen:
+                        self.add_diag("MATCH_DUPLICATE_001",
+                                      f"duplicate match arm for variant '{pattern.variant}'", pattern)
+                    seen.add(pattern.variant)
+                    if wildcard_seen:
+                        self.add_diag("MATCH_UNREACHABLE_001",
+                                      f"match arm for '{pattern.variant}' is unreachable after wildcard", pattern)
+                    if len(pattern.bindings) != len(variant.payload_types):
+                        self.add_diag("MATCH_BINDING_ARITY_001",
+                                      f"variant '{variant.name}' expects {len(variant.payload_types)} binding(s), found {len(pattern.bindings)}",
+                                      pattern)
+                    for index, binding_name in enumerate(pattern.bindings):
+                        payload_type = variant.payload_types[index] if index < len(variant.payload_types) else "Error"
+                        if binding_name in {b for b in pattern.bindings[:index]}:
+                            self.add_diag("NAME_DUPLICATE_001",
+                                          f"'{binding_name}' is already bound in this pattern", pattern)
+                        self.define(binding_name, VarInfo(payload_type, mutable=False, mode="view"), pattern)
+            self.check_block(arm.body, new_scope=False)
+            self.pop()
+            merged_moves |= self.moved_variables
+        self.moved_variables = before_moves | merged_moves
+        if not stmt.arms:
+            self.add_diag("MATCH_EMPTY_001", "match statement requires at least one arm", stmt)
+        elif enum_decl is not None and not wildcard_seen and seen != set(variants):
+            missing = sorted(set(variants) - seen)
+            self.add_diag("MATCH_NON_EXHAUSTIVE_001",
+                          f"match on '{enum_decl.name}' is not exhaustive; missing: {', '.join(missing)}", stmt)
 
     def is_mutable_target(self, node: ast.Node) -> bool:
         if isinstance(node, ast.Name):
@@ -296,6 +455,19 @@ class TypeChecker:
                 self.try_depth += 1
                 t = self.infer(node.value)
                 self.try_depth -= 1
+                result = self.result_types(t)
+                if result is not None:
+                    ok_type, error_type = result
+                    enclosing = self.result_types(self.current_return)
+                    if enclosing is None:
+                        self.add_diag("ERROR_TRY_RESULT_001",
+                                      f"try on Result requires the enclosing function to return Result<T, E>, found {self.current_return}",
+                                      node)
+                    elif not self.assignable(error_type, enclosing[1]):
+                        self.add_diag("ERROR_TRY_ERROR_001",
+                                      f"try error type {error_type} is not compatible with function error type {enclosing[1]}",
+                                      node)
+                    return ok_type
                 return t
             t = self.infer(node.value)
             if node.operator in {"!", "not"}:
@@ -315,6 +487,15 @@ class TypeChecker:
         if isinstance(node, ast.FieldAccess):
             qname = self.qualified_name(node)
             if qname in BUILTINS: return f"Builtin:{qname}"
+            enum_variant = self.enum_constructor(qname)
+            if enum_variant is not None:
+                enum_decl, variant = enum_variant
+                if variant.payload_types:
+                    self.add_diag("ENUM_VARIANT_ARITY_001",
+                                  f"variant '{variant.name}' of enum '{enum_decl.name}' requires {len(variant.payload_types)} payload argument(s)",
+                                  node)
+                    return "Error"
+                return enum_decl.name
             base = self.infer(node.target)
             if base.startswith("ShapeType:"):
                 base = base.split(":", 1)[1]
@@ -330,6 +511,9 @@ class TypeChecker:
             qname = self.qualified_name(node.callee)
             if qname in self.shapes:
                 return self.infer_shape_constructor(qname, node)
+            enum_variant = self.enum_constructor(qname)
+            if enum_variant is not None:
+                return self.infer_enum_constructor(enum_variant[0], enum_variant[1], node)
             if qname in BUILTINS:
                 return self.infer_builtin(qname, node)
             if qname in self.functions:
@@ -358,6 +542,34 @@ class TypeChecker:
             base = self.qualified_name(node.target)
             return f"{base}.{node.name}" if base else None
         return None
+
+    def enum_constructor(self, qname: str | None) -> tuple[ast.EnumDecl, ast.EnumVariant] | None:
+        if not qname or "." not in qname:
+            return None
+        enum_name, variant_name = qname.rsplit(".", 1)
+        enum_decl = self.enums.get(enum_name)
+        if enum_decl is None:
+            return None
+        for variant in enum_decl.variants:
+            if variant.name == variant_name:
+                return enum_decl, variant
+        return None
+
+    def infer_enum_constructor(self, enum_decl: ast.EnumDecl, variant: ast.EnumVariant, node: ast.Call) -> str:
+        if any(arg.name is not None for arg in node.arguments):
+            self.add_diag("CALL_NAMED_ARGS_001", f"enum variant {enum_decl.name}.{variant.name} uses positional payloads", node)
+        if len(node.arguments) != len(variant.payload_types):
+            self.add_diag("ENUM_VARIANT_ARITY_001",
+                          f"variant '{variant.name}' expects {len(variant.payload_types)} argument(s), found {len(node.arguments)}",
+                          node)
+        for index, arg in enumerate(node.arguments):
+            actual = self.infer(arg.value)
+            if index < len(variant.payload_types):
+                expected = variant.payload_types[index]
+                if not self.assignable(actual, expected):
+                    self.add_diag("TYPE_ARGUMENT_001",
+                                  f"variant payload {index + 1} expects {expected}, found {actual}", arg.value)
+        return enum_decl.name
 
     def infer_shape_constructor(self, name: str, node: ast.Call) -> str:
         shape = self.shapes[name]
@@ -404,6 +616,12 @@ class TypeChecker:
         if name == "some":
             if len(types) != 1: self.add_diag("CALL_ARITY_001", f"some expects 1 argument, found {len(types)}", node)
             return f"Option<{types[0]}>" if types else "Error"
+        if name == "ok":
+            if len(types) != 1: self.add_diag("CALL_ARITY_001", f"ok expects 1 argument, found {len(types)}", node)
+            return f"Result<{types[0]}, Unknown>" if types else "Error"
+        if name == "err":
+            if len(types) != 1: self.add_diag("CALL_ARITY_001", f"err expects 1 argument, found {len(types)}", node)
+            return f"Result<Unknown, {types[0]}>" if types else "Error"
         if name == "net.get":
             if len(types) not in {1, 2} or not types or types[0] != "Text":
                 self.add_diag("CALL_ARGUMENT_001", "net.get expects url: Text and optional timeout: Duration", node)
@@ -486,11 +704,24 @@ class TypeChecker:
         missing = [p.name for p in params if p.name not in used]
         if missing: self.add_diag("CALL_ARGUMENT_MISSING_001", f"missing argument(s): {', '.join(missing)}", call)
 
-    def is_copy_type(self, type_name: str) -> bool:
+    def is_copy_type(self, type_name: str, _seen: set[str] | None = None) -> bool:
         if type_name in {"Bool", "Int", "Float", "Text", "Unit", "Duration", "Bytes", "Length", "Frequency", "Percent"}:
             return True
-        if type_name.startswith("Option<") and type_name.endswith(">"):
-            return self.is_copy_type(type_name[7:-1])
+        generic = parse_generic_type(type_name)
+        if generic is not None:
+            name, args = generic
+            if name in {"Option", "Result"}:
+                return all(self.is_copy_type(arg, _seen) for arg in args)
+            return False
+        enum_decl = self.enums.get(type_name)
+        if enum_decl is not None:
+            seen = set(_seen or ())
+            if type_name in seen:
+                return False
+            seen.add(type_name)
+            return all(self.is_copy_type(payload_type, seen)
+                       for variant in enum_decl.variants
+                       for payload_type in variant.payload_types)
         return False
 
     def place_path(self, node: ast.Node) -> str | None:

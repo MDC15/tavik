@@ -44,6 +44,10 @@ class CEmitter:
                 "",
             ]
         for decl in self.program.declarations:
+            if isinstance(decl, ast.EnumDecl):
+                raise NativeCompileError(
+                    f"native C backend does not yet lower enum declarations (found '{decl.name}')"
+                )
             if isinstance(decl, ast.FunctionDecl):
                 if decl.failures:
                     raise NativeCompileError(f"native C backend does not yet lower fallible function '{decl.name}'")

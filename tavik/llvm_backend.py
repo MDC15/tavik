@@ -24,6 +24,9 @@ from .mir import (
     BuiltinCall,
     Call,
     Const,
+    EnumConstruct,
+    EnumPayload,
+    EnumTag,
     FieldLoad,
     InsertField,
     Jump,
@@ -34,12 +37,18 @@ from .mir import (
     OptionNone,
     OptionSome,
     OptionUnwrap,
+    ResultErr,
+    ResultIsOk,
+    ResultOk,
+    ResultUnwrap,
+    ResultUnwrapErr,
     Return,
     ShapeConstruct,
     StoreLocal,
     UnaryOp,
     Unreachable,
     option_inner,
+    result_types,
     verify_module,
 )
 
@@ -75,8 +84,11 @@ class LLVMEmitter:
         self._strings: dict[str, ir.GlobalVariable] = {}
         self._fn_map: dict[str, ir.Function] = {}
         self.shapes = module.shapes
+        self.enums = module.enums
         self._shape_types: dict[str, ir.Type] = {}
         self._shape_visiting: set[str] = set()
+        self._enum_types: dict[str, ir.Type] = {}
+        self._enum_visiting: set[str] = set()
         self._declare_runtime()
         self._declare_functions()
 
@@ -98,8 +110,13 @@ class LLVMEmitter:
         inner = option_inner(type_name)
         if inner is not None:
             return ir.LiteralStructType([self.i1, self._llvm_type(inner)])
+        result = result_types(type_name)
+        if result is not None:
+            return ir.LiteralStructType([self.i1, self._llvm_type(result[0]), self._llvm_type(result[1])])
         if type_name in self.shapes:
             return self._shape_type(type_name)
+        if type_name in self.enums:
+            return self._enum_type(type_name)
         if type_name not in _LLVM_TYPES:
             raise LLVMBackendError(f"LLVM backend does not support type '{type_name}' yet")
         return {
@@ -125,6 +142,48 @@ class LLVMEmitter:
         struct_type = ir.LiteralStructType(fields)
         self._shape_types[name] = struct_type
         return struct_type
+
+    def _enum_type(self, name: str) -> ir.Type:
+        if name in self._enum_types:
+            return self._enum_types[name]
+        enum_decl = self.enums.get(name)
+        if enum_decl is None:
+            raise LLVMBackendError(f"unknown enum '{name}'")
+        if name in self._enum_visiting:
+            raise LLVMBackendError(f"recursive enum '{name}' is not supported by the LLVM backend yet")
+        self._enum_visiting.add(name)
+        fields: list[ir.Type] = [self.i64]
+        for variant in enum_decl.variants:
+            for payload_type in variant.payload_types:
+                fields.append(self._llvm_type(payload_type))
+        self._enum_visiting.remove(name)
+        struct_type = ir.LiteralStructType(fields)
+        self._enum_types[name] = struct_type
+        return struct_type
+
+    def _enum_variant_index(self, enum_name: str, variant_name: str) -> int:
+        enum_decl = self.enums.get(enum_name)
+        if enum_decl is None:
+            raise LLVMBackendError(f"unknown enum '{enum_name}'")
+        for index, variant in enumerate(enum_decl.variants):
+            if variant.name == variant_name:
+                return index
+        raise LLVMBackendError(f"enum '{enum_name}' has no variant '{variant_name}'")
+
+    def _enum_payload_field_index(self, enum_name: str, variant_name: str, payload_index: int) -> int:
+        enum_decl = self.enums.get(enum_name)
+        if enum_decl is None:
+            raise LLVMBackendError(f"unknown enum '{enum_name}'")
+        field_index = 1
+        for variant in enum_decl.variants:
+            if variant.name == variant_name:
+                if not (0 <= payload_index < len(variant.payload_types)):
+                    raise LLVMBackendError(
+                        f"enum '{enum_name}.{variant_name}' payload index {payload_index} out of range"
+                    )
+                return field_index + payload_index
+            field_index += len(variant.payload_types)
+        raise LLVMBackendError(f"enum '{enum_name}' has no variant '{variant_name}'")
 
     def _field_index(self, shape_name: str, field_name: str) -> int:
         shape = self.shapes.get(shape_name)
@@ -345,6 +404,59 @@ class LLVMEmitter:
             payload = builder.extract_value(aggregate, 1)
             self._store(builder, state, inst.dest, payload)
             return
+        if isinstance(inst, EnumConstruct):
+            struct_type = self._enum_type(inst.enum_name)
+            aggregate = ir.Constant(struct_type, ir.Undefined)
+            tag = ir.Constant(self.i64, self._enum_variant_index(inst.enum_name, inst.variant_name))
+            aggregate = builder.insert_value(aggregate, tag, 0)
+            for index, arg in enumerate(inst.args):
+                field_index = self._enum_payload_field_index(inst.enum_name, inst.variant_name, index)
+                value = self._load(builder, state, arg)
+                aggregate = builder.insert_value(aggregate, value, field_index)
+            self._store(builder, state, inst.dest, aggregate)
+            return
+        if isinstance(inst, EnumTag):
+            aggregate = self._load(builder, state, inst.value)
+            tag = builder.extract_value(aggregate, 0)
+            self._store(builder, state, inst.dest, tag)
+            return
+        if isinstance(inst, EnumPayload):
+            aggregate = self._load(builder, state, inst.value)
+            field_index = self._enum_payload_field_index(inst.enum_name, inst.variant_name, inst.index)
+            payload = builder.extract_value(aggregate, field_index)
+            self._store(builder, state, inst.dest, payload)
+            return
+        if isinstance(inst, ResultOk):
+            struct_type = self._llvm_type(inst.type_name)
+            value = self._load(builder, state, inst.value)
+            aggregate = ir.Constant(struct_type, ir.Undefined)
+            aggregate = builder.insert_value(aggregate, ir.Constant(self.i1, 1), 0)
+            aggregate = builder.insert_value(aggregate, value, 1)
+            self._store(builder, state, inst.dest, aggregate)
+            return
+        if isinstance(inst, ResultErr):
+            struct_type = self._llvm_type(inst.type_name)
+            value = self._load(builder, state, inst.value)
+            aggregate = ir.Constant(struct_type, ir.Undefined)
+            aggregate = builder.insert_value(aggregate, ir.Constant(self.i1, 0), 0)
+            aggregate = builder.insert_value(aggregate, value, 2)
+            self._store(builder, state, inst.dest, aggregate)
+            return
+        if isinstance(inst, ResultIsOk):
+            aggregate = self._load(builder, state, inst.value)
+            tag = builder.extract_value(aggregate, 0)
+            self._store(builder, state, inst.dest, tag)
+            return
+        if isinstance(inst, ResultUnwrap):
+            aggregate = self._load(builder, state, inst.value)
+            payload = builder.extract_value(aggregate, 1)
+            self._store(builder, state, inst.dest, payload)
+            return
+        if isinstance(inst, ResultUnwrapErr):
+            aggregate = self._load(builder, state, inst.value)
+            payload = builder.extract_value(aggregate, 2)
+            self._store(builder, state, inst.dest, payload)
+            return
         raise LLVMBackendError(f"unsupported MIR instruction {type(inst).__name__}")
 
     def _emit_binary(self, builder: ir.IRBuilder, state: "_FunctionState", inst: BinaryOp) -> None:
@@ -434,8 +546,6 @@ class LLVMEmitter:
         elif name == "assert":
             self._emit_assert(builder, state, Assert(inst.args[0], "assertion failed"))
             return
-        elif name == "some":
-            raise LLVMBackendError("LLVM backend does not support Option values yet")
         else:
             raise LLVMBackendError(f"unsupported builtin '{name}'")
         if inst.dest is not None:

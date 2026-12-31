@@ -1,0 +1,47 @@
+import std::io
+
+enum Outcome {
+    Passed(i32),
+    Failed(Text),
+    Empty,
+}
+
+fn checked_sub(a: i32, b: i32) -> Result<i32, Text> !{} {
+    if a < b {
+        return err("negative")
+    }
+    return ok(a - b)
+}
+
+fn subtract_and_increment(a: i32, b: i32) -> Result<i32, Text> !{} {
+    let value: i32 = try checked_sub(a, b)
+    return ok(value + 1)
+}
+
+fn describe(outcome: Outcome) -> Text !{} {
+    match outcome {
+        Outcome::Passed(value) => { return "passed" }
+        Outcome::Failed(message) => { return message }
+        Outcome::Empty => { return "empty" }
+    }
+}
+
+fn main() -> Unit !{io} {
+    let good: Result<i32, Text> = subtract_and_increment(10, 5)
+    if let value = good {
+        io::println(value)
+    } else {
+        io::println("unexpected error")
+    }
+
+    let failed: Result<i32, Text> = subtract_and_increment(1, 5)
+    if let value = failed {
+        io::println(value)
+    } else {
+        io::println("propagated error")
+    }
+
+    io::println(describe(Outcome::Passed(7)))
+    io::println(describe(Outcome::Failed("failed")))
+    io::println(describe(Outcome::Empty))
+}

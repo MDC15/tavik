@@ -28,7 +28,7 @@ class CliTests(unittest.TestCase):
     def test_test_command_reports_text_and_json(self):
         proc = run_cli("test", str(ROOT / "tests/language_test.tvk"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("2 passed, 0 failed", proc.stdout)
+        self.assertIn("3 passed, 0 failed", proc.stdout)
         proc = run_cli("test", str(ROOT / "tests/language_test.tvk"), "--format", "json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)

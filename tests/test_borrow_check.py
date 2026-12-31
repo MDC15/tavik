@@ -363,6 +363,49 @@ class BorrowCheckTests(unittest.TestCase):
         )
         self.assertIn("OWNERSHIP_MOVE_BORROWED_001", codes(bad))
 
+    def test_option_result_and_enum_payload_moves(self):
+        source = (
+            "shape Item { n: Int }\n"
+            "enum Boxed { Pack(Item) }\n"
+            "fn main() {\n"
+            "  let a = Item(n: 1)\n"
+            "  let opt = some(a)\n"
+            "  print(a.n)\n"
+            "}\n"
+        )
+        self.assertIn("OWNERSHIP_USE_AFTER_MOVE_001", codes(source))
+
+        source = (
+            "shape Item { n: Int }\n"
+            "fn main() {\n"
+            "  let a = Item(n: 1)\n"
+            "  let result: Result<Item, Int> = ok(a)\n"
+            "  print(a.n)\n"
+            "}\n"
+        )
+        self.assertIn("OWNERSHIP_USE_AFTER_MOVE_001", codes(source))
+
+        source = (
+            "shape Item { n: Int }\n"
+            "fn main() {\n"
+            "  let a = Item(n: 1)\n"
+            "  let result: Result<Int, Item> = err(a)\n"
+            "  print(a.n)\n"
+            "}\n"
+        )
+        self.assertIn("OWNERSHIP_USE_AFTER_MOVE_001", codes(source))
+
+        source = (
+            "shape Item { n: Int }\n"
+            "enum Boxed { Pack(Item) }\n"
+            "fn main() {\n"
+            "  let a = Item(n: 1)\n"
+            "  let boxed = Boxed.Pack(a)\n"
+            "  print(a.n)\n"
+            "}\n"
+        )
+        self.assertIn("OWNERSHIP_USE_AFTER_MOVE_001", codes(source))
+
     def test_valid_whole_program_has_no_diagnostics(self):
         source = (
             "shape Actor { health: Int, name: Text }\n"

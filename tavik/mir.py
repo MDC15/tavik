@@ -142,6 +142,68 @@ class OptionUnwrap:
     type_name: str = ""
 
 
+@dataclass
+class EnumConstruct:
+    dest: str
+    enum_name: str
+    variant_name: str
+    args: list[str]
+    type_name: str
+
+
+@dataclass
+class EnumTag:
+    dest: str
+    value: str
+    enum_name: str
+    type_name: str = "Int"
+
+
+@dataclass
+class EnumPayload:
+    dest: str
+    value: str
+    enum_name: str
+    variant_name: str
+    index: int
+    type_name: str
+
+
+@dataclass
+class ResultOk:
+    dest: str
+    value: str
+    type_name: str
+
+
+@dataclass
+class ResultErr:
+    dest: str
+    value: str
+    type_name: str
+
+
+@dataclass
+class ResultIsOk:
+    dest: str
+    value: str
+    type_name: str = "Bool"
+
+
+@dataclass
+class ResultUnwrap:
+    dest: str
+    value: str
+    type_name: str = ""
+
+
+@dataclass
+class ResultUnwrapErr:
+    dest: str
+    value: str
+    type_name: str = ""
+
+
 # --- terminators -----------------------------------------------------------
 
 @dataclass
@@ -202,6 +264,7 @@ class MirFunction:
 class MirModule:
     functions: list[MirFunction]
     shapes: dict[str, ast.ShapeDecl] = field(default_factory=dict)
+    enums: dict[str, ast.EnumDecl] = field(default_factory=dict)
     source_file: str = "<memory>"
 
 
@@ -213,10 +276,39 @@ def option_inner(type_name: str) -> str | None:
     return None
 
 
+def split_type_args(type_name: str) -> tuple[str, list[str]] | None:
+    if "<" not in type_name or not type_name.endswith(">"):
+        return None
+    name, rest = type_name.split("<", 1)
+    body = rest[:-1]
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(body):
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(body[start:index].strip())
+            start = index + 1
+    parts.append(body[start:].strip())
+    return name.strip(), [part for part in parts if part]
+
+
+def result_types(type_name: str) -> tuple[str, str] | None:
+    generic = split_type_args(type_name)
+    if generic and generic[0] == "Result" and len(generic[1]) == 2:
+        return generic[1][0], generic[1][1]
+    return None
+
+
 def _result_dest(inst: Any) -> str | None:
     if isinstance(inst, (Const, LoadLocal, UnaryOp, BinaryOp, ShapeConstruct, FieldLoad, InsertField)):
         return inst.dest
     if isinstance(inst, (OptionSome, OptionNone, OptionIsSome, OptionUnwrap)):
+        return inst.dest
+    if isinstance(inst, (EnumConstruct, EnumTag, EnumPayload, ResultOk, ResultErr, ResultIsOk, ResultUnwrap, ResultUnwrapErr)):
         return inst.dest
     if isinstance(inst, (Call, BuiltinCall)):
         return inst.dest
@@ -230,10 +322,10 @@ def verify_module(module: MirModule) -> None:
             raise MirError(f"duplicate MIR function '{fn.name}'")
         names.add(fn.name)
     for fn in module.functions:
-        _verify_function(fn, names)
+        _verify_function(fn, names, module.enums)
 
 
-def _verify_function(fn: MirFunction, function_names: set[str]) -> None:
+def _verify_function(fn: MirFunction, function_names: set[str], module_enums: dict[str, ast.EnumDecl]) -> None:
     labels = [block.label for block in fn.blocks]
     if len(labels) != len(set(labels)):
         raise MirError(f"MIR function '{fn.name}' has duplicate block labels")
@@ -255,6 +347,7 @@ def _verify_function(fn: MirFunction, function_names: set[str]) -> None:
             if isinstance(inst, Call) and inst.callee not in function_names:
                 raise MirError(f"MIR function '{fn.name}' calls unknown function '{inst.callee}'")
             _verify_option_inst(fn, inst)
+            _verify_enum_inst(fn, inst, module_enums)
         term = block.terminator
         if term is None:
             raise MirError(f"MIR function '{fn.name}' block '{block.label}' has no terminator")
@@ -296,12 +389,64 @@ def _verify_option_inst(fn: MirFunction, inst: Any) -> None:
             raise MirError(f"MIR option unwrap result type mismatch in function '{fn.name}'")
 
 
+def _verify_enum_inst(fn: MirFunction, inst: Any, module_enums: dict[str, ast.EnumDecl]) -> None:
+    if isinstance(inst, EnumConstruct):
+        enum_decl = module_enums.get(inst.enum_name)
+        if enum_decl is None:
+            raise MirError(f"MIR enum constructor references unknown enum '{inst.enum_name}'")
+        variant = next((v for v in enum_decl.variants if v.name == inst.variant_name), None)
+        if variant is None:
+            raise MirError(f"MIR enum '{inst.enum_name}' has no variant '{inst.variant_name}'")
+        if len(inst.args) != len(variant.payload_types):
+            raise MirError(f"MIR enum variant '{inst.enum_name}.{inst.variant_name}' payload arity mismatch")
+        for arg, expected in zip(inst.args, variant.payload_types):
+            if fn.locals[arg].type_name != expected:
+                raise MirError(f"MIR enum payload type mismatch for '{inst.enum_name}.{inst.variant_name}'")
+    elif isinstance(inst, EnumTag):
+        if fn.locals[inst.value].type_name != inst.enum_name:
+            raise MirError(f"MIR enum tag operand does not have type '{inst.enum_name}'")
+    elif isinstance(inst, EnumPayload):
+        enum_decl = module_enums.get(inst.enum_name)
+        if enum_decl is None:
+            raise MirError(f"MIR enum payload references unknown enum '{inst.enum_name}'")
+        variant = next((v for v in enum_decl.variants if v.name == inst.variant_name), None)
+        if variant is None or not (0 <= inst.index < len(variant.payload_types)):
+            raise MirError(f"MIR enum payload index out of range for '{inst.enum_name}.{inst.variant_name}'")
+        if fn.locals[inst.dest].type_name != variant.payload_types[inst.index]:
+            raise MirError(f"MIR enum payload result type mismatch for '{inst.enum_name}.{inst.variant_name}'")
+    elif isinstance(inst, ResultOk):
+        result = result_types(fn.locals[inst.dest].type_name)
+        if result is None or fn.locals[inst.value].type_name != result[0]:
+            raise MirError("MIR Result ok payload type mismatch")
+    elif isinstance(inst, ResultErr):
+        result = result_types(fn.locals[inst.dest].type_name)
+        if result is None or fn.locals[inst.value].type_name != result[1]:
+            raise MirError("MIR Result err payload type mismatch")
+    elif isinstance(inst, ResultIsOk):
+        if result_types(fn.locals[inst.value].type_name) is None:
+            raise MirError("MIR Result tag operand must be Result<T, E>")
+    elif isinstance(inst, ResultUnwrap):
+        result = result_types(fn.locals[inst.value].type_name)
+        if result is None or fn.locals[inst.dest].type_name != result[0]:
+            raise MirError("MIR Result unwrap result type mismatch")
+    elif isinstance(inst, ResultUnwrapErr):
+        result = result_types(fn.locals[inst.value].type_name)
+        if result is None or fn.locals[inst.dest].type_name != result[1]:
+            raise MirError("MIR Result error unwrap result type mismatch")
+
+
 def _inst_operands(inst: Any) -> list[str]:
     if isinstance(inst, StoreLocal):
         return [inst.value]
     if isinstance(inst, OptionSome):
         return [inst.value]
     if isinstance(inst, (OptionIsSome, OptionUnwrap)):
+        return [inst.value]
+    if isinstance(inst, EnumConstruct):
+        return list(inst.args)
+    if isinstance(inst, (EnumTag, EnumPayload)):
+        return [inst.value]
+    if isinstance(inst, (ResultOk, ResultErr, ResultIsOk, ResultUnwrap, ResultUnwrapErr)):
         return [inst.value]
     if isinstance(inst, UnaryOp):
         return [inst.operand]
@@ -340,6 +485,9 @@ class MirLowerer:
         self.shapes = {
             d.name: d for d in program.declarations if isinstance(d, ast.ShapeDecl)
         }
+        self.enums = {
+            d.name: d for d in program.declarations if isinstance(d, ast.EnumDecl)
+        }
         self.module: MirModule | None = None
 
     # -- module/function setup
@@ -348,7 +496,7 @@ class MirLowerer:
         for decl in self.program.declarations:
             if isinstance(decl, ast.FunctionDecl):
                 funcs.append(self._lower_function(decl))
-        module = MirModule(funcs, dict(self.shapes), self.file)
+        module = MirModule(funcs, dict(self.shapes), dict(self.enums), self.file)
         verify_module(module)
         return module
 
@@ -465,6 +613,18 @@ class MirLowerer:
             return f"{base}.{node.name}" if base else None
         return None
 
+    def _enum_variant(self, qname: str | None) -> tuple[ast.EnumDecl, ast.EnumVariant] | None:
+        if not qname or "." not in qname:
+            return None
+        enum_name, variant_name = qname.rsplit(".", 1)
+        enum_decl = self.enums.get(enum_name)
+        if enum_decl is None:
+            return None
+        for variant in enum_decl.variants:
+            if variant.name == variant_name:
+                return enum_decl, variant
+        return None
+
     # -- statements
     def _stmts(self, statements: list[ast.Node]) -> None:
         for stmt in statements:
@@ -508,6 +668,9 @@ class MirLowerer:
             return
         if isinstance(stmt, ast.IfLetStmt):
             self._if_let_stmt(stmt)
+            return
+        if isinstance(stmt, ast.MatchStmt):
+            self._match_stmt(stmt)
             return
         if isinstance(stmt, ast.WhileStmt):
             self._while_stmt(stmt)
@@ -565,10 +728,16 @@ class MirLowerer:
         source = self._expr(stmt.value)
         source_type = self._expr_type(source)
         inner = option_inner(source_type)
+        result = result_types(source_type) if inner is None else None
+        if inner is None and result is None:
+            raise MirError(f"if let requires Option<T> or Result<T, E>, found {source_type}")
         if inner is None:
-            raise MirError(f"if let requires Option<T>, found {source_type}")
-        is_some = self._temp("Bool", "is_some")
-        self.current.instructions.append(OptionIsSome(is_some, source, "Bool"))
+            inner = result[0]
+            is_some = self._temp("Bool", "is_ok")
+            self.current.instructions.append(ResultIsOk(is_some, source, "Bool"))
+        else:
+            is_some = self._temp("Bool", "is_some")
+            self.current.instructions.append(OptionIsSome(is_some, source, "Bool"))
         then_block = self._new_block("iflet.then")
         else_block = self._new_block("iflet.else") if stmt.else_body is not None else None
         merge_block = self._new_block("iflet.merge")
@@ -576,7 +745,10 @@ class MirLowerer:
         self._switch(then_block)
         self._push_scope()
         local = self._new_local(stmt.name, inner, mutable=False)
-        self.current.instructions.append(OptionUnwrap(local, source, inner))
+        if result is None:
+            self.current.instructions.append(OptionUnwrap(local, source, inner))
+        else:
+            self.current.instructions.append(ResultUnwrap(local, source, inner))
         self.scopes[-1][stmt.name] = local
         self._stmts(stmt.then_body)
         self._pop_scope()
@@ -594,6 +766,101 @@ class MirLowerer:
         else:
             else_falls = True
         if then_falls or else_falls:
+            self._switch(merge_block)
+        else:
+            merge_block.terminator = Unreachable()
+            self.current = merge_block
+
+    def _match_stmt(self, stmt: ast.MatchStmt) -> None:
+        if not stmt.arms:
+            raise MirError("match statement requires at least one arm")
+        value = self._expr(stmt.value)
+        value_type = self._expr_type(value)
+        enum_decl = self.enums.get(value_type)
+        if enum_decl is None:
+            raise MirError(f"match requires an enum value, found {value_type}")
+        variants = {variant.name: index for index, variant in enumerate(enum_decl.variants)}
+        template = next((arm.pattern for arm in stmt.arms if arm.pattern.enum_name is not None), None)
+        if template is not None and template.enum_name != value_type:
+            raise MirError(
+                f"match pattern enum '{template.enum_name}' does not match value enum '{value_type}'"
+            )
+        wildcard_seen = False
+        covered: set[str] = set()
+        for arm in stmt.arms:
+            pattern = arm.pattern
+            if pattern.variant is None:
+                if wildcard_seen:
+                    raise MirError("duplicate wildcard match arm in MIR")
+                wildcard_seen = True
+                continue
+            if wildcard_seen:
+                raise MirError(f"match arm for '{pattern.variant}' is unreachable after wildcard")
+            if pattern.variant not in variants:
+                raise MirError(f"enum '{value_type}' has no variant '{pattern.variant}'")
+            if pattern.variant in covered:
+                raise MirError(f"duplicate match arm for variant '{pattern.variant}'")
+            covered.add(pattern.variant)
+        if not wildcard_seen and covered != set(variants):
+            missing = ", ".join(sorted(set(variants) - covered))
+            raise MirError(f"match on '{value_type}' is not exhaustive; missing: {missing}")
+
+        merge_block = self._new_block("match.merge")
+        test_blocks = [self._new_block(f"match.test.{index}") for index in range(len(stmt.arms))]
+        arm_blocks = [self._new_block(f"match.arm.{index}") for index in range(len(stmt.arms))]
+        self._terminate(Jump(test_blocks[0].label))
+
+        for index, arm in enumerate(stmt.arms):
+            self._switch(test_blocks[index])
+            pattern = arm.pattern
+            if pattern.variant is None:
+                self._terminate(Jump(arm_blocks[index].label))
+                continue
+            tag = self._temp("Int", "enum_tag")
+            self.current.instructions.append(EnumTag(tag, value, value_type, "Int"))
+            expected_tag = self._temp("Int", "enum_tag_const")
+            self.current.instructions.append(Const(expected_tag, variants[pattern.variant], "Int"))
+            matches = self._temp("Bool", "match_cmp")
+            self.current.instructions.append(BinaryOp(matches, "==", tag, expected_tag, "Bool"))
+            next_block = (
+                test_blocks[index + 1]
+                if index + 1 < len(test_blocks)
+                else merge_block
+            )
+            self._terminate(Branch(matches, arm_blocks[index].label, next_block.label))
+
+        any_falls = False
+        for index, arm in enumerate(stmt.arms):
+            self._switch(arm_blocks[index])
+            self._push_scope()
+            pattern = arm.pattern
+            if pattern.variant is not None:
+                variant = next(v for v in enum_decl.variants if v.name == pattern.variant)
+                if len(pattern.bindings) != len(variant.payload_types):
+                    raise MirError(
+                        f"variant '{variant.name}' expects {len(variant.payload_types)} binding(s), "
+                        f"found {len(pattern.bindings)}"
+                    )
+                for binding_index, binding_name in enumerate(pattern.bindings):
+                    payload_type = variant.payload_types[binding_index]
+                    local = self._new_local(binding_name, payload_type, mutable=False)
+                    self.current.instructions.append(
+                        EnumPayload(
+                            local,
+                            value,
+                            value_type,
+                            variant.name,
+                            binding_index,
+                            payload_type,
+                        )
+                    )
+                    self.scopes[-1][binding_name] = local
+            self._stmts(arm.body)
+            self._pop_scope()
+            if self.current.terminator is None:
+                self._terminate(Jump(merge_block.label))
+                any_falls = True
+        if any_falls:
             self._switch(merge_block)
         else:
             merge_block.terminator = Unreachable()
@@ -687,12 +954,12 @@ class MirLowerer:
             self.current.instructions.append(LoadLocal(dest, local, self.locals[local].type_name))
             return dest
         if isinstance(node, ast.Unary):
-            operand = self._expr(node.value)
             op = node.operator
             if op == "not":
                 op = "!"
             if op == "try":
-                raise MirError("MIR backend does not support error propagation yet")
+                return self._try_expr(node)
+            operand = self._expr(node.value)
             result_type = "Bool" if op == "!" else self._expr_type(operand)
             dest = self._temp(result_type, "unary")
             self.current.instructions.append(UnaryOp(dest, op, operand, result_type))
@@ -716,6 +983,13 @@ class MirLowerer:
                     "MIR backend supports Option comparison against none only "
                     f"(found {left_type} {node.operator} {right_type})"
                 )
+            if node.operator in {"==", "!="} and not (
+                is_scalar_type(left_type) and is_scalar_type(right_type)
+            ):
+                raise MirError(
+                    "MIR backend supports equality only on scalar values "
+                    f"(found {left_type} {node.operator} {right_type})"
+                )
             result_type = self._binary_result_type(node.operator, left_type, right_type)
             dest = self._temp(result_type, "bin")
             self.current.instructions.append(BinaryOp(dest, node.operator, left, right, result_type))
@@ -736,6 +1010,19 @@ class MirLowerer:
             name = self._qualified_name(node)
             if name in self.functions:
                 raise MirError(f"function reference '{name}' is not a first-class value in MIR")
+            variant = self._enum_variant(name)
+            if variant is not None:
+                enum_decl, variant_decl = variant
+                if variant_decl.payload_types:
+                    raise MirError(
+                        f"variant '{variant_decl.name}' of enum '{enum_decl.name}' requires "
+                        f"{len(variant_decl.payload_types)} payload argument(s)"
+                    )
+                dest = self._temp(enum_decl.name, "enum")
+                self.current.instructions.append(
+                    EnumConstruct(dest, enum_decl.name, variant_decl.name, [], enum_decl.name)
+                )
+                return dest
             try:
                 base = self._expr(node.target)
             except MirError as exc:
@@ -753,6 +1040,43 @@ class MirLowerer:
         if isinstance(node, ast.Call):
             return self._call(node, expected)
         raise MirError(f"MIR lowering does not support expression {type(node).__name__}")
+
+    def _try_expr(self, node: ast.Unary) -> str:
+        return_type = self._canonical_type(self.decl.return_type)
+        enclosing = result_types(return_type)
+        if enclosing is None:
+            raise MirError(
+                f"try requires the enclosing function to return Result<T, E>, found {return_type}"
+            )
+        operand = self._expr(node.value, return_type)
+        operand_type = self._expr_type(operand)
+        actual = result_types(operand_type)
+        if actual is None:
+            raise MirError(f"try requires a Result<T, E> operand, found {operand_type}")
+        ok_type, error_type = actual
+        if error_type != enclosing[1]:
+            raise MirError(
+                f"try error type {error_type} is not compatible with function error type {enclosing[1]}"
+            )
+        if ok_type == "Unknown":
+            raise MirError(
+                "cannot infer Result ok type for try; add an explicit Result<T, E> annotation"
+            )
+        is_ok = self._temp("Bool", "is_ok")
+        self.current.instructions.append(ResultIsOk(is_ok, operand, "Bool"))
+        ok_block = self._new_block("try.ok")
+        err_block = self._new_block("try.err")
+        self._terminate(Branch(is_ok, ok_block.label, err_block.label))
+        self._switch(err_block)
+        error_value = self._temp(error_type, "try_err")
+        self.current.instructions.append(ResultUnwrapErr(error_value, operand, error_type))
+        propagated = self._temp(return_type, "try_propagate")
+        self.current.instructions.append(ResultErr(propagated, error_value, return_type))
+        self._terminate(Return(propagated, return_type))
+        self._switch(ok_block)
+        dest = self._temp(ok_type, "try")
+        self.current.instructions.append(ResultUnwrap(dest, operand, ok_type))
+        return dest
 
     def _compare_none(self, other: ast.Node, operator: str, expected: str | None) -> str:
         value = self._expr(other, expected)
@@ -803,6 +1127,30 @@ class MirLowerer:
             raise MirError("MIR backend requires direct named calls")
         if name in self.shapes:
             return self._shape_construct(name, node)
+        variant = self._enum_variant(name)
+        if variant is not None:
+            enum_decl, variant_decl = variant
+            if any(arg.name is not None for arg in node.arguments):
+                raise MirError(f"enum variant {enum_decl.name}.{variant_decl.name} uses positional payloads")
+            if len(node.arguments) != len(variant_decl.payload_types):
+                raise MirError(
+                    f"variant '{variant_decl.name}' expects {len(variant_decl.payload_types)} argument(s), "
+                    f"found {len(node.arguments)}"
+                )
+            args = [
+                self._expr(arg.value, expected_type)
+                for arg, expected_type in zip(node.arguments, variant_decl.payload_types)
+            ]
+            for arg, expected_type in zip(args, variant_decl.payload_types):
+                if self._expr_type(arg) != expected_type:
+                    raise MirError(
+                        f"MIR enum payload type mismatch for '{enum_decl.name}.{variant_decl.name}'"
+                    )
+            dest = self._temp(enum_decl.name, "enum")
+            self.current.instructions.append(
+                EnumConstruct(dest, enum_decl.name, variant_decl.name, args, enum_decl.name)
+            )
+            return dest
         if name in self.functions:
             decl = self.functions[name]
             ordered = self._ordered_args(decl.params, node.arguments)
@@ -826,6 +1174,27 @@ class MirLowerer:
             option_type = f"Option<{inner_type}>"
             dest = self._temp(option_type, "some")
             self.current.instructions.append(OptionSome(dest, value, option_type))
+            return dest
+        if name in {"ok", "err"}:
+            if len(node.arguments) != 1:
+                raise MirError(f"{name} expects one argument")
+            expected_result = result_types(self._canonical_type(expected)) if expected else None
+            if expected_result is None:
+                raise MirError(
+                    f"cannot infer Result type for '{name}'; add an explicit Result<T, E> annotation"
+                )
+            inner_expected = expected_result[0] if name == "ok" else expected_result[1]
+            if inner_expected == "Unknown":
+                raise MirError(
+                    f"cannot infer Result type for '{name}'; add an explicit Result<T, E> annotation"
+                )
+            value = self._expr(node.arguments[0].value, inner_expected)
+            result_type = f"Result<{expected_result[0]}, {expected_result[1]}>"
+            dest = self._temp(result_type, name)
+            if name == "ok":
+                self.current.instructions.append(ResultOk(dest, value, result_type))
+            else:
+                self.current.instructions.append(ResultErr(dest, value, result_type))
             return dest
         # builtins
         arg_values = [self._expr(arg.value) for arg in node.arguments]
@@ -952,6 +1321,26 @@ def _format_inst(inst: Any) -> str:
         return f"{inst.dest}: Bool = is_some {inst.value}"
     if isinstance(inst, OptionUnwrap):
         return f"{inst.dest}: {inst.type_name} = unwrap {inst.value}"
+    if isinstance(inst, EnumConstruct):
+        args = ", ".join(inst.args)
+        return f"{inst.dest}: {inst.type_name} = enum {inst.enum_name}.{inst.variant_name}({args})"
+    if isinstance(inst, EnumTag):
+        return f"{inst.dest}: Int = enum_tag {inst.value} ({inst.enum_name})"
+    if isinstance(inst, EnumPayload):
+        return (
+            f"{inst.dest}: {inst.type_name} = enum_payload {inst.enum_name}."
+            f"{inst.variant_name}[{inst.index}] from {inst.value}"
+        )
+    if isinstance(inst, ResultOk):
+        return f"{inst.dest}: {inst.type_name} = ok {inst.value}"
+    if isinstance(inst, ResultErr):
+        return f"{inst.dest}: {inst.type_name} = err {inst.value}"
+    if isinstance(inst, ResultIsOk):
+        return f"{inst.dest}: Bool = is_ok {inst.value}"
+    if isinstance(inst, ResultUnwrap):
+        return f"{inst.dest}: {inst.type_name} = unwrap_ok {inst.value}"
+    if isinstance(inst, ResultUnwrapErr):
+        return f"{inst.dest}: {inst.type_name} = unwrap_err {inst.value}"
     return repr(inst)
 
 

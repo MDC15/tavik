@@ -20,6 +20,11 @@ only the generated application is expected to be free of LLVM runtime linkage.
 Current MIR has explicit basic blocks, typed locals, branches/jumps/returns,
 arithmetic/comparison operations, direct calls, builtins, struct construction
 and field access, `Option<T>` (`some`/`none`/`is_some`/`unwrap` plus `if let`
-control flow), asserts, and contract checks. `Result`/fallible calls,
-borrowed-parameter lowering, deadlines and async are rejected with explicit
+control flow), `Result<T, E>` (`ok`/`err`/`is_ok`/`unwrap_ok`/`unwrap_err`
+plus `try` error-return CFG and `if let` control flow), enums (`enum` construct,
+tag dispatch, payload extraction for exhaustive `match`), asserts, and contract
+checks. Direct LLVM lowering implements these scalar/aggregate operations with
+private tagged/flattened layouts. Borrowed-parameter lowering, declared
+`fails`/host-capability fallible calls, deadlines, async, recursive enum
+layouts, and printing/comparison of aggregate tags are rejected with explicit
 diagnostics until their semantics and backends are implemented.

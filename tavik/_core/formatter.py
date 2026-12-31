@@ -14,8 +14,19 @@ class Formatter:
         rendered = []
         for decl in program.declarations:
             if isinstance(decl, ast.ShapeDecl): rendered.append(self.shape_decl(decl))
+            elif isinstance(decl, ast.EnumDecl): rendered.append(self.enum_decl(decl))
             elif isinstance(decl, ast.FunctionDecl): rendered.append(self.function_decl(decl))
         return "\n\n".join(rendered).rstrip() + "\n"
+
+    def enum_decl(self, decl: ast.EnumDecl) -> str:
+        lines = [f"enum {decl.name} {{"]
+        for variant in decl.variants:
+            if variant.payload_types:
+                lines.append(f"  {variant.name}({', '.join(variant.payload_types)})")
+            else:
+                lines.append(f"  {variant.name}")
+        lines.append("}")
+        return "\n".join(lines)
 
     def shape_decl(self, decl: ast.ShapeDecl) -> str:
         lines = [f"shape {decl.name} {{"]
@@ -87,6 +98,21 @@ class Formatter:
                 lines[-1] += " else {"
                 for child in node.else_body: lines.extend(self.stmt(child, depth + 1))
                 lines.append(f"{pad}}}")
+            return lines
+        if isinstance(node, ast.MatchStmt):
+            lines = [f"{pad}match {self.expr(node.value)} {{"]
+            for arm in node.arms:
+                pattern = arm.pattern
+                if pattern.variant is None:
+                    text = "_"
+                else:
+                    text = f"{pattern.enum_name}.{pattern.variant}"
+                    if pattern.bindings:
+                        text += f"({', '.join(pattern.bindings)})"
+                lines.append(f"{pad}  {text} => {{")
+                for child in arm.body: lines.extend(self.stmt(child, depth + 2))
+                lines.append(f"{pad}  }}")
+            lines.append(f"{pad}}}")
             return lines
         if isinstance(node, ast.ArenaStmt):
             lines = [f"{pad}arena {node.name} {{"]

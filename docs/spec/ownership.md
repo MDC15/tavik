@@ -22,9 +22,11 @@ each bootstrap AST function (integrated into `frontend.compile_source`):
 - Field-sensitive places: moving `a.x` does not move `a.y`; sibling field
   borrows such as `f(&mut a.x, &mut a.y)` are allowed; accessing a moved field
   or moving/escaping a partially moved aggregate is rejected.
-- Move/copy distinction: scalar and `Text`/unit/dimension types (and
-  `Option<copy>`) are copy values; structs are non-copy and move into `own`
-  parameters.
+- Move/copy distinction: scalar and `Text`/unit/dimension types,
+  `Option<copy>`, `Result<copy, copy>`, and enums whose payloads are all copy
+  are copy values; structs and aggregates with non-copy payloads move into
+  `own` parameters or constructor payloads. `if let` and `match` pattern
+  bindings are immutable views of extracted payloads.
 - Branch merge: a value possibly moved on one branch is unavailable after the
   join; loop-carried moves are rejected on the back-edge.
 - Borrowed parameter boundaries: `view`/`share` are shared loans,
@@ -42,10 +44,10 @@ scope-bound borrow tokens, overlap checks for parent/child place paths, linear
 not implement Rust-style region/lifetime inference, interprocedural loan
 propagation, closures, self-referential types, pinning, Send/Sync, async
 cancellation safety, or safe FFI pointer contracts. Native LLVM lowering
-currently accepts owned scalar, struct and `Option<T>` values; the legacy C
-backend accepts scalars only. Both reject borrowed function parameters with an
-explicit backend diagnostic rather than pretending to preserve borrow
-semantics.
+currently accepts owned scalar, struct, `Option<T>`, `Result<T, E>` and enum
+values (excluding recursive enum layouts); the legacy C backend accepts scalars
+only. Both reject borrowed function parameters with an explicit backend
+diagnostic rather than pretending to preserve borrow semantics.
 
 No project should claim memory safety guarantees stronger than those explicitly
 validated by the 0.2 subset. Full borrow checking and lifetime inference remain

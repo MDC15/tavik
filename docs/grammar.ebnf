@@ -1,9 +1,12 @@
-(* Tavik 0.2 executable subset. This grammar is not the full roadmap grammar. *)
-module          = { import_decl | struct_decl | function_decl } ;
+(* Tavik 0.2/0.3 executable subset. This grammar is not the full roadmap grammar. *)
+module          = { import_decl | struct_decl | enum_decl | function_decl } ;
 import_decl     = "import", "std::io", [newline] ;
 struct_decl     = ("struct" | "shape"), identifier, "{",
                   { identifier, ":", type_name,
                     ["between", expression, "and", expression], [","] }, "}" ;
+enum_decl       = ["pub"], "enum", identifier, "{",
+                  { enum_variant, [","] }, "}" ;
+enum_variant    = identifier, ["(", [type_name, { ",", type_name }], ")"] ;
 function_decl   = ["pub"], "fn", identifier, "(", [parameters], ")",
                   ["->", return_type], [effect_clause], block ;
 parameters      = parameter, { ",", parameter } ;
@@ -13,19 +16,26 @@ mode            = "own" | "view" | "viewmut" | "share" | "inout" ;
 effect_clause   = "!", "{", [identifier, { ",", identifier }], "}" ;
 return_type     = type_name ;
 type_name       = "i32" | "i64" | "f64" | "bool" | "Unit" | "String" | "str"
+                | "Option", "<", type_name, ">"
+                | "Result", "<", type_name, ",", type_name, ">"
                 | identifier ;
 block           = "{", { statement }, "}" ;
-statement       = let_decl | assignment | return_stmt | if_stmt | while_stmt
-                | arena_stmt | expression ;
+statement       = let_decl | assignment | return_stmt | if_stmt | match_stmt
+                | while_stmt | arena_stmt | expression ;
 let_decl        = ("let" | "let mut" | "var"), identifier, [":", type_name],
                   "=", expression ;
 assignment      = lvalue, ("=" | "+=" | "-=" | "*=" | "/="), expression ;
 return_stmt     = "return", [expression] ;
 if_stmt         = "if", expression, block, ["else", block] ;
+match_stmt      = "match", expression, "{",
+                  { match_pattern, "=>", block, [","] }, "}" ;
+match_pattern   = "_"
+                | identifier, ".", identifier,
+                  ["(", [identifier, { ",", identifier }], ")"] ;
 while_stmt      = "while", expression, block ;
 arena_stmt      = "arena", identifier, block ;
 expression      = unary | primary, { binary_operator, primary } ;
-unary           = ("-" | "!" | "not"), expression ;
+unary           = ("-" | "!" | "not" | "try"), expression ;
 primary         = number | string | boolean | identifier | call
                 | field_access | "(", expression, ")" ;
 call            = identifier, "(", [arguments], ")" ;

@@ -74,6 +74,8 @@ class Parser:
         while not self.at("EOF"):
             if self.at_word("shape"):
                 declarations.append(self.parse_shape())
+            elif self.at_word("enum"):
+                declarations.append(self.parse_enum())
             elif self.at_word("fn"):
                 declarations.append(self.parse_function())
             elif self.at_word("layout"):
@@ -123,6 +125,35 @@ class Parser:
                 self.end_statement()
         end = self.expect("}").end
         return ast.ShapeDecl(start, end, name, fields)
+
+    def parse_enum(self) -> ast.EnumDecl:
+        start = self.expect_word("enum").start
+        name = str(self.expect("IDENT").value)
+        self.skip_nl()
+        self.expect("{")
+        self.skip_nl()
+        variants: list[ast.EnumVariant] = []
+        while not self.at("}"):
+            vstart = self.current.start
+            vname = str(self.expect("IDENT").value)
+            payload: list[str] = []
+            if self.at("("):
+                self.advance()
+                if not self.at(")"):
+                    while True:
+                        payload.append(self.parse_type())
+                        if not self.at(","):
+                            break
+                        self.advance()
+                self.expect(")")
+            variants.append(ast.EnumVariant(vstart, self.current.start, vname, payload))
+            if self.at(","):
+                self.advance()
+                self.skip_nl()
+            else:
+                self.end_statement()
+        end = self.expect("}").end
+        return ast.EnumDecl(start, end, name, variants)
 
     def parse_function(self) -> ast.FunctionDecl:
         start = self.expect_word("fn").start
@@ -232,6 +263,8 @@ class Parser:
             return ast.ReturnStmt(start, value.end, value)
         if self.at_word("if"):
             return self.parse_if()
+        if self.at_word("match"):
+            return self.parse_match()
         if self.at_word("while"):
             start = self.advance().start
             condition = self.parse_expression()
@@ -298,6 +331,46 @@ class Parser:
             self.i = after_then
         end = (else_body[-1].end if else_body else (then_body[-1].end if then_body else self.current.start))
         return ast.IfStmt(start, end, condition, then_body, else_body)
+
+    def parse_match(self) -> ast.MatchStmt:
+        start = self.expect_word("match").start
+        value = self.parse_expression()
+        self.skip_nl()
+        self.expect("{")
+        self.skip_nl()
+        arms: list[ast.MatchArm] = []
+        while not self.at("}") and not self.at("EOF"):
+            arm_start = self.current.start
+            if self.at("IDENT", "_"):
+                self.advance()
+                pattern = ast.MatchPattern(arm_start, self.current.start, None, None, [])
+            else:
+                enum_name = str(self.expect("IDENT").value)
+                self.expect(".")
+                variant = str(self.expect("IDENT").value)
+                bindings: list[str] = []
+                if self.at("("):
+                    self.advance()
+                    if not self.at(")"):
+                        while True:
+                            bindings.append(str(self.expect("IDENT").value))
+                            if not self.at(","):
+                                break
+                            self.advance()
+                    self.expect(")")
+                pattern = ast.MatchPattern(arm_start, self.current.start, enum_name, variant, bindings)
+            self.expect("=>")
+            self.skip_nl()
+            self.expect("{")
+            body, close = self.parse_block_contents()
+            arms.append(ast.MatchArm(arm_start, close.end, pattern, body))
+            if self.at(","):
+                self.advance()
+            self.skip_nl()
+            if self.at(";") or self.at("NL"):
+                self.skip_nl()
+        close = self.expect("}")
+        return ast.MatchStmt(start, close.end, value, arms)
 
     def parse_expression(self, min_prec: int = 0, stop_words: set[str] | None = None) -> ast.Node:
         stop_words = stop_words or set()

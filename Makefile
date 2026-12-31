@@ -16,6 +16,10 @@ examples:
 	$(UV) run python -m tavik run examples/contracts.tvk
 	$(UV) run python -m tavik build examples/game_loop.tvk -o build/game_loop
 	./build/game_loop
+	$(UV) run python -m tavik check examples/enums_result.tvk
+	$(UV) run python -m tavik run examples/enums_result.tvk
+	$(UV) run python -m tavik build examples/enums_result.tvk -o build/enums_result
+	./build/enums_result
 runtime:
 	mkdir -p build
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -Iruntime -c runtime/tavik_runtime.c -o build/tavik_runtime.o

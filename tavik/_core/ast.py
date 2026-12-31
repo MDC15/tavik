@@ -25,6 +25,32 @@ class ShapeDecl(Node):
     fields: list[FieldDecl]
 
 @dataclass
+class EnumVariant(Node):
+    name: str
+    payload_types: list[str] = field(default_factory=list)
+
+@dataclass
+class EnumDecl(Node):
+    name: str
+    variants: list[EnumVariant] = field(default_factory=list)
+
+@dataclass
+class MatchPattern(Node):
+    enum_name: str | None
+    variant: str | None
+    bindings: list[str] = field(default_factory=list)
+
+@dataclass
+class MatchArm(Node):
+    pattern: MatchPattern
+    body: list[Node]
+
+@dataclass
+class MatchStmt(Node):
+    value: Node
+    arms: list[MatchArm]
+
+@dataclass
 class Param(Node):
     name: str
     type_name: str

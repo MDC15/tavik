@@ -24,3 +24,37 @@ fn test_loop_and_branch() -> Unit !{} {
     }
     assert(sum == 6)
 }
+
+enum Outcome {
+    Passed(i32),
+    Failed(Text),
+    Empty,
+}
+
+fn checked_sub(a: i32, b: i32) -> Result<i32, Text> !{} {
+    if a < b { return err("negative") }
+    return ok(a - b)
+}
+
+fn use_sub(a: i32, b: i32) -> Result<i32, Text> !{} {
+    let value: i32 = try checked_sub(a, b)
+    return ok(value + 1)
+}
+
+fn describe(outcome: Outcome) -> i32 !{} {
+    match outcome {
+        Outcome::Passed(value) => { return value }
+        Outcome::Failed(message) => { return len(message) }
+        Outcome::Empty => { return -1 }
+    }
+}
+
+fn test_enum_and_result() -> Unit !{} {
+    let good: Result<i32, Text> = use_sub(10, 5)
+    if let value = good { assert(value == 6) } else { assert(false) }
+    let failed: Result<i32, Text> = use_sub(1, 5)
+    if let value = failed { assert(false) } else { assert(true) }
+    assert(describe(Outcome::Passed(7)) == 7)
+    assert(describe(Outcome::Failed("oops")) == 4)
+    assert(describe(Outcome::Empty) == -1)
+}
