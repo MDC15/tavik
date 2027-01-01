@@ -1,0 +1,8 @@
+import std::io
+import geometry
+
+fn main() -> i32 !{io} {
+    let p: geometry::Point = geometry::Point(x: 2, y: 3)
+    io::println(geometry::scaled_sum(p, 4))
+    return 0
+}

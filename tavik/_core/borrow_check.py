@@ -82,6 +82,10 @@ class Binding:
     type_name: str
     mutable: bool = False
     mode: str = "own"
+    # True when the binding is a borrowed function parameter (or a pattern
+    # binding derived from one); unresolved generic parameters then cannot be
+    # copied out because an instantiation may be a non-copy aggregate.
+    strict_borrow: bool = False
 
     @property
     def borrowed(self) -> bool:
@@ -181,6 +185,48 @@ class _BorrowFlowChecker:
             return generic[1][0]
         return None
 
+    def pattern_bindings(self, pattern: ast.MatchPattern, value_type: str,
+                         result: dict[str, str]) -> None:
+        if pattern.kind == "binding" and pattern.name:
+            result[pattern.name] = value_type
+            return
+        if pattern.kind == "tuple":
+            generic = _split_generic(value_type)
+            args = generic[1] if generic and generic[0] == "Tuple" else []
+            for index, item in enumerate(pattern.items):
+                self.pattern_bindings(item, args[index] if index < len(args) else "Error", result)
+            return
+        if pattern.kind == "variant":
+            enum_decl = self.enums.get(pattern.enum_name or "")
+            if enum_decl is not None and pattern.variant is not None:
+                generic = _split_generic(value_type)
+                mapping = {}
+                if generic and generic[0] == enum_decl.name:
+                    mapping = {p: a for p, a in zip(enum_decl.type_params, generic[1])}
+                variant = next((v for v in enum_decl.variants if v.name == pattern.variant), None)
+                if variant is not None:
+                    items = pattern.items
+                    if not items and pattern.bindings:
+                        items = [ast.MatchPattern(pattern.start, pattern.end, None, None, [],
+                                                  kind="binding", name=name)
+                                 for name in pattern.bindings]
+                    for index, item in enumerate(items):
+                        payload = variant.payload_types[index] if index < len(variant.payload_types) else "Error"
+                        for param, arg in mapping.items():
+                            payload = payload.replace(param, arg) if payload == param else payload
+                        self.pattern_bindings(item, payload, result)
+            return
+        if pattern.kind == "constructor":
+            inner = "Error"
+            if pattern.name == "some":
+                inner = self.option_inner(value_type) or "Error"
+            elif pattern.name in {"ok", "err"}:
+                generic = _split_generic(value_type)
+                if generic and generic[0] == "Result" and len(generic[1]) == 2:
+                    inner = generic[1][0 if pattern.name == "ok" else 1]
+            for item in pattern.items:
+                self.pattern_bindings(item, inner, result)
+
     def bind_inner(self, type_name: str) -> str | None:
         inner = self.option_inner(type_name)
         if inner is not None:
@@ -191,7 +237,23 @@ class _BorrowFlowChecker:
         return None
 
     def copy_type(self, type_name: str) -> bool:
+        if type_name in getattr(self, "current_type_params", set()):
+            return True
         return is_copy_type(type_name, self.enums)
+
+    def borrowed_copy_type(self, type_name: str, binding: Binding | None = None) -> bool:
+        """Whether a borrowed value may be copied out of its borrow.
+
+        Unresolved generic type parameters are treated as potentially owning:
+        an instantiation may be a non-copy aggregate, so returning or moving a
+        borrowed parameter of type ``T`` is rejected. Pattern bindings derived
+        from an owned value keep the usual generic-copy behaviour.
+        """
+        if type_name in getattr(self, "current_type_params", set()):
+            if binding is None or binding.strict_borrow:
+                return False
+            return True
+        return self.copy_type(type_name)
 
     def enum_variant(self, qname: str | None) -> tuple[ast.EnumDecl, ast.EnumVariant] | None:
         if not qname or "." not in qname:
@@ -249,7 +311,7 @@ class _BorrowFlowChecker:
     def move_place(self, state: State, path: str, binding: Binding, node: ast.Node) -> State:
         display = self.display_place(path)
         type_name = self.place_type(path, binding)
-        if binding.borrowed and not self.copy_type(type_name):
+        if binding.borrowed and not self.borrowed_copy_type(type_name, binding):
             self.add_diag(
                 "OWNERSHIP_MOVE_BORROWED_001",
                 f"cannot move borrowed value '{binding.name}'",
@@ -405,12 +467,14 @@ class _BorrowFlowChecker:
                     _, state = self.eval_expr(arg.value, env, state)
                     continue
                 payload_type = variant_decl.payload_types[index]
-                if not self.copy_type(payload_type):
-                    path, binding = self.resolve_place(arg.value, env)
-                    if path is not None and binding is not None:
-                        self.check_read(state, path, arg.value)
-                        state = self.move_place(state, path, binding, arg.value)
-                        continue
+                path, binding = self.resolve_place(arg.value, env)
+                if path is not None and binding is not None and (
+                    not self.copy_type(payload_type)
+                    or (binding.borrowed and not self.borrowed_copy_type(payload_type, binding))
+                ):
+                    self.check_read(state, path, arg.value)
+                    state = self.move_place(state, path, binding, arg.value)
+                    continue
                 _, state = self.eval_expr(arg.value, env, state)
             return enum_decl.name, state
         if qname in self.functions:
@@ -425,7 +489,9 @@ class _BorrowFlowChecker:
                     if path is not None and binding is not None:
                         self.check_read(state, path, arg.value)
                         arg_type = self.place_type(path, binding)
-                        if not self.copy_type(arg_type):
+                        if not self.copy_type(arg_type) or (
+                            binding.borrowed and not self.borrowed_copy_type(arg_type, binding)
+                        ):
                             state = self.move_place(state, path, binding, arg.value)
                     else:
                         arg_type, state = self.eval_expr(arg.value, env, state)
@@ -462,9 +528,12 @@ class _BorrowFlowChecker:
         for arg in node.arguments:
             field_decl = fields.get(arg.name) if arg.name else None
             field_type = field_decl.type_name if field_decl else None
-            if field_type is not None and not self.copy_type(field_type):
+            if field_type is not None:
                 path, binding = self.resolve_place(arg.value, env)
-                if path is not None and binding is not None:
+                if path is not None and binding is not None and (
+                    not self.copy_type(field_type)
+                    or (binding.borrowed and not self.borrowed_copy_type(field_type, binding))
+                ):
                     self.check_read(state, path, arg.value)
                     state = self.move_place(state, path, binding, arg.value)
                     continue
@@ -538,7 +607,9 @@ class _BorrowFlowChecker:
                 if path is not None and binding is not None:
                     ptype = self.place_type(path, binding)
                     self.check_read(state, path, arg.value)
-                    if not self.copy_type(ptype):
+                    if not self.copy_type(ptype) or (
+                        binding.borrowed and not self.borrowed_copy_type(ptype, binding)
+                    ):
                         state = self.move_place(state, path, binding, arg.value)
                 else:
                     _, state = self.eval_expr(arg.value, env, state)
@@ -668,7 +739,7 @@ class _BorrowFlowChecker:
             return state
         path, binding = self.resolve_place(stmt.value, env)
         value_type, state = self.eval_expr(stmt.value, env, state)
-        if path is not None and binding is not None and binding.borrowed and not self.copy_type(value_type):
+        if path is not None and binding is not None and binding.borrowed and not self.borrowed_copy_type(value_type, binding):
             self.add_diag(
                 "OWNERSHIP_BORROW_ESCAPE_001",
                 f"borrowed value '{binding.name}' cannot escape through a return",
@@ -739,7 +810,11 @@ class _BorrowFlowChecker:
             self.connect(preds, eval_id)
             inner = self.bind_inner(self.static_type(stmt.value, env)) or "Error"
             then_env = dict(env)
-            pattern_binding = Binding(self.new_key(stmt.name), stmt.name, inner, False, "view")
+            _source_path, source_binding = self.resolve_place(stmt.value, env)
+            pattern_binding = Binding(
+                self.new_key(stmt.name), stmt.name, inner, False, "view",
+                bool(source_binding and source_binding.strict_borrow),
+            )
             then_env[stmt.name] = pattern_binding
             then_exits = self.compile_block(stmt.then_body, then_env, [eval_id])
             if stmt.else_body is not None:
@@ -756,20 +831,19 @@ class _BorrowFlowChecker:
             match_id = self.new_node("match", stmt, env)
             self.connect(preds, match_id)
             value_type = self.static_type(stmt.value, env)
-            enum_decl = self.enums.get(value_type)
+            _source_path, source_binding = self.resolve_place(stmt.value, env)
+            source_strict_borrow = bool(source_binding and source_binding.strict_borrow)
             exits: list[int] = []
             for arm in stmt.arms:
                 arm_env = dict(env)
-                pattern = arm.pattern
-                if enum_decl is not None and pattern.variant is not None:
-                    variant = next((v for v in enum_decl.variants if v.name == pattern.variant), None)
-                    if variant is not None:
-                        for index, binding_name in enumerate(pattern.bindings):
-                            if index < len(variant.payload_types):
-                                key = self.new_key(binding_name)
-                                arm_env[binding_name] = Binding(
-                                    key, binding_name, variant.payload_types[index], False, "view"
-                                )
+                bindings: dict[str, str] = {}
+                self.pattern_bindings(arm.pattern, value_type, bindings)
+                for binding_name, binding_type in bindings.items():
+                    key = self.new_key(binding_name)
+                    arm_env[binding_name] = Binding(
+                        key, binding_name, binding_type, False, "view",
+                        source_strict_borrow,
+                    )
                 arm_exits = self.compile_block(arm.body, arm_env, [match_id])
                 for exit_id in arm_exits:
                     if exit_id not in exits:
@@ -813,12 +887,16 @@ class _BorrowFlowChecker:
         return state
 
     def analyze_function(self, decl: ast.FunctionDecl):
+        self.current_type_params = set(decl.type_params)
         self._nodes = []
         env: dict[str, Binding] = {}
         for param in decl.params:
             key = self.new_key(param.name)
-            binding = Binding(key, param.name, param.type_name,
-                              param.mode in {"inout", "viewmut"}, param.mode)
+            binding = Binding(
+                key, param.name, param.type_name,
+                param.mode in {"inout", "viewmut"}, param.mode,
+                param.mode in BORROWED_MODES,
+            )
             env[param.name] = binding
         entry = self.new_node("start", None, env)
         self.compile_block(decl.body, env, [entry])

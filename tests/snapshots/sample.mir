@@ -1,0 +1,57 @@
+fn add(param_a.0: Int, param_b.1: Int) -> Int !{} {
+  entry.0:
+    _t1.load: Int = load param_a.0
+    _t2.load: Int = load param_b.1
+    _t3.bin: Int = _t1.load + _t2.load
+    return _t3.bin
+}
+fn main() -> Int !{io} {
+  entry.0:
+    _t1.const: Int = const 0
+    store _t1.const -> i.0
+    _t2.const: Int = const 0
+    store _t2.const -> total.1
+    jump while.cond.1
+  while.cond.1:
+    _t3.load: Int = load i.0
+    _t4.const: Int = const 4
+    _t5.bin: Bool = _t3.load < _t4.const
+    branch _t5.bin ? while.body.2 : while.exit.3
+  while.body.2:
+    _t6.load: Int = load i.0
+    _t7.const: Int = const 2
+    _t8.bin: Int = _t6.load % _t7.const
+    _t9.const: Int = const 0
+    _t10.bin: Bool = _t8.bin == _t9.const
+    branch _t10.bin ? then.4 : else.5
+  while.exit.3:
+    _t20.load: Int = load total.1
+    builtin print(_t20.load) -> Unit
+    _t21.const: Text = const 't'
+    _t22.const: Text = const 'v'
+    _t23.builtin = builtin string.concat(_t21.const, _t22.const) -> Text
+    builtin print(_t23.builtin) -> Unit
+    _t24.const: Float = const 2.9
+    _t25.builtin = builtin math.floor(_t24.const) -> Int
+    builtin print(_t25.builtin) -> Unit
+    _t26.load: Int = load total.1
+    return _t26.load
+  then.4:
+    _t11.load: Int = load total.1
+    _t12.load: Int = load i.0
+    _t13.call = call add(_t11.load, _t12.load) -> Int
+    store _t13.call -> total.1
+    jump merge.6
+  else.5:
+    _t14.const: Int = const 1
+    _t15.load: Int = load total.1
+    _t16.assign: Int = _t15.load + _t14.const
+    store _t16.assign -> total.1
+    jump merge.6
+  merge.6:
+    _t17.const: Int = const 1
+    _t18.load: Int = load i.0
+    _t19.assign: Int = _t18.load + _t17.const
+    store _t19.assign -> i.0
+    jump while.cond.1
+}

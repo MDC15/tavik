@@ -1,0 +1,34 @@
+import std::string
+import std::math
+
+fn test_string_module() -> Unit !{} {
+    assert(string::len("tavik") == 5)
+    assert(string::contains("hello world", "lo wo"))
+    assert(string::contains("hello", "xyz") == false)
+    assert(string::starts_with("tavik", "ta"))
+    assert(string::ends_with("tavik", "vik"))
+    assert(string::ends_with("tavik", "longer") == false)
+    assert(string::concat("ta", "vik") == "tavik")
+    assert("ta" + "vik" == "tavik")
+    assert("abc" == "abc")
+    assert("abc" != "abd")
+    assert("abc" < "abd")
+}
+
+fn test_math_module() -> Unit !{} {
+    assert(math::sqrt(16.0) == 4.0)
+    assert(math::pow(2.0, 4.0) == 16.0)
+    assert(math::floor(3.9) == 3)
+    assert(math::ceil(3.1) == 4)
+    assert(math::sin(0.0) == 0.0)
+    assert(math::cos(0.0) == 1.0)
+    assert(math::log(1.0) == 0.0)
+    assert(math::exp(0.0) == 1.0)
+}
+
+fn test_empty_string_boundaries() -> Unit !{} {
+    assert(string::starts_with("abc", ""))
+    assert(string::ends_with("abc", ""))
+    assert(string::contains("abc", ""))
+    assert(string::len("") == 0)
+}

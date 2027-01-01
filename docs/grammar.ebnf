@@ -1,43 +1,65 @@
 (* Tavik 0.2/0.3 executable subset. This grammar is not the full roadmap grammar. *)
-module          = { import_decl | struct_decl | enum_decl | function_decl } ;
-import_decl     = "import", "std::io", [newline] ;
-struct_decl     = ("struct" | "shape"), identifier, "{",
+module          = { import_decl | struct_decl | enum_decl | trait_decl
+                  | impl_decl | function_decl } ;
+import_decl     = "import", ("std::io" | "std::string" | "std::math"
+                  | module_path), [newline] ;
+module_path     = identifier, { "::", identifier } ;
+struct_decl     = ["pub"], ("struct" | "shape"), identifier, [generic_params], "{",
                   { identifier, ":", type_name,
                     ["between", expression, "and", expression], [","] }, "}" ;
-enum_decl       = ["pub"], "enum", identifier, "{",
+enum_decl       = ["pub"], "enum", identifier, [generic_params], "{",
                   { enum_variant, [","] }, "}" ;
 enum_variant    = identifier, ["(", [type_name, { ",", type_name }], ")"] ;
-function_decl   = ["pub"], "fn", identifier, "(", [parameters], ")",
-                  ["->", return_type], [effect_clause], block ;
+trait_decl      = ["pub"], "trait", identifier, "{",
+                  { trait_method_sig }, "}" ;
+trait_method_sig = "fn", identifier, "(", [parameters], ")",
+                  ["->", type_name], [effect_clause] ;
+impl_decl       = "impl", [generic_params],
+                  (type_name, "for", type_name | type_name), "{",
+                  { function_decl }, "}" ;
+function_decl   = ["pub"], "fn", identifier, [generic_params], "(",
+                  [parameters], ")", ["->", return_type], [effect_clause],
+                  block ;
+generic_params  = "<", type_param, { ",", type_param }, ">" ;
+type_param      = identifier, [":", trait_bound, { "+", trait_bound }] ;
+trait_bound     = module_path ;
 parameters      = parameter, { ",", parameter } ;
-parameter       = [mode], identifier, ":", ["&" | "&mut"], type_name
-                | identifier, ":", ["&" | "&mut"], type_name ;
+parameter       = [mode], identifier, ":", ["&" | "&mut"], type_name ;
 mode            = "own" | "view" | "viewmut" | "share" | "inout" ;
 effect_clause   = "!", "{", [identifier, { ",", identifier }], "}" ;
 return_type     = type_name ;
 type_name       = "i32" | "i64" | "f64" | "bool" | "Unit" | "String" | "str"
                 | "Option", "<", type_name, ">"
                 | "Result", "<", type_name, ",", type_name, ">"
-                | identifier ;
+                | "Tuple", "<", type_name, { ",", type_name }, ">"
+                | identifier, ["<", type_name, { ",", type_name }, ">"]
+                | module_path, ".", identifier, ["<", type_name, { ",", type_name }, ">"] ;
 block           = "{", { statement }, "}" ;
-statement       = let_decl | assignment | return_stmt | if_stmt | match_stmt
-                | while_stmt | arena_stmt | expression ;
+statement       = let_decl | assignment | return_stmt | if_stmt
+                | if_let_stmt | match_stmt | while_stmt | arena_stmt
+                | expression ;
 let_decl        = ("let" | "let mut" | "var"), identifier, [":", type_name],
                   "=", expression ;
+if_let_stmt     = "if", "let", identifier, "=", expression, block,
+                  ["else", block] ;
 assignment      = lvalue, ("=" | "+=" | "-=" | "*=" | "/="), expression ;
 return_stmt     = "return", [expression] ;
 if_stmt         = "if", expression, block, ["else", block] ;
 match_stmt      = "match", expression, "{",
-                  { match_pattern, "=>", block, [","] }, "}" ;
+                  { match_arm, [","] }, "}" ;
+match_arm       = match_pattern, ["if", expression], "=>", block ;
 match_pattern   = "_"
-                | identifier, ".", identifier,
-                  ["(", [identifier, { ",", identifier }], ")"] ;
+                | number | string | "true" | "false" | identifier
+                | "(", [match_pattern, { ",", match_pattern }], ")"
+                | match_path, ["(", [match_pattern, { ",", match_pattern }], ")"] ;
+match_path      = identifier, ".", identifier, { ".", identifier } ;
 while_stmt      = "while", expression, block ;
 arena_stmt      = "arena", identifier, block ;
 expression      = unary | primary, { binary_operator, primary } ;
 unary           = ("-" | "!" | "not" | "try"), expression ;
 primary         = number | string | boolean | identifier | call
-                | field_access | "(", expression, ")" ;
+                | field_access | tuple_expr | "(", expression, ")" ;
+tuple_expr      = "(", expression, ",", expression, { ",", expression }, ")" ;
 call            = identifier, "(", [arguments], ")" ;
 arguments       = argument, { ",", argument } ;
 argument        = [identifier, ":"], expression ;

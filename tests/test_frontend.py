@@ -66,7 +66,8 @@ class FrontendTests(unittest.TestCase):
         )
         normalized = normalize(source)
         self.assertIn("enum Color {", normalized)
-        self.assertNotIn("pub enum", normalized)
+        # `pub` is preserved so the local module resolver can enforce visibility.
+        self.assertIn("pub enum", normalized)
 
     def test_enum_and_match_format_round_trip(self):
         from tavik.frontend import normalize

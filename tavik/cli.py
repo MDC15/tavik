@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse
+import hashlib
 import json
 import shutil
 import sys
@@ -12,7 +13,15 @@ from ._core.parser import ParseError
 from ._core.lexer import LexError
 from ._core.runtime import Interpreter, TavikRuntimeError
 from .compiler import emit_llvm, emit_mir, build_native, ToolchainError
-from .project import load_manifest, new_project, ManifestError
+from .project import (
+    ManifestError,
+    add_path_dependency,
+    load_manifest,
+    new_project,
+    remove_dependency,
+    resolve_project,
+    write_lockfile,
+)
 from .vm import TavikVM, VMCompileError, VMRuntimeError
 
 
@@ -135,13 +144,37 @@ def cmd_run(args):
     return int(value) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
+def _optimization_for(profile: str | None, opt: str | None) -> str:
+    if opt:
+        return opt
+    if profile == "debug":
+        return "-O0"
+    return "-O2"
+
+
 def cmd_build(args):
     if args.file is None:
-        return cmd_project_build(argparse.Namespace(root=".", clang=args.clang, target=args.target, opt=args.opt, backend=args.backend))
+        return cmd_project_build(argparse.Namespace(
+            root=".",
+            clang=args.clang,
+            target=args.target,
+            opt=args.opt,
+            backend=args.backend,
+            profile=getattr(args, "profile", None),
+            force=getattr(args, "force", False),
+        ))
     source = _read(args.file)
     try:
         output = args.output or str(Path("build") / Path(args.file).stem)
-        out = build_native(source, output, clang=args.clang, optimization=(args.opt or "-O2"), target=args.target, file=args.file, backend=args.backend)
+        out = build_native(
+            source,
+            output,
+            clang=args.clang,
+            optimization=_optimization_for(getattr(args, "profile", None), args.opt),
+            target=args.target,
+            file=args.file,
+            backend=args.backend,
+        )
         print(f"built {out}")
         return 0
     except ToolchainError as exc:
@@ -290,6 +323,11 @@ def cmd_test(args):
     return 1 if any_failed else 0
 
 
+def cmd_lsp(_args):
+    from .lsp import serve
+    return serve(sys.stdin.buffer, sys.stdout.buffer)
+
+
 def cmd_doctor(_args):
     print(f"Tavik {__version__} | language {__import__('tavik').LANGUAGE_VERSION}")
     for tool in ("clang", "uv"):
@@ -319,9 +357,26 @@ def cmd_init(args):
         return 2
 
 
+def _build_fingerprint(source: str, src: Path, packages: dict, options: dict) -> str:
+    digest = hashlib.sha256()
+    digest.update(source.encode("utf-8"))
+    for name in sorted(packages):
+        package = packages[name]
+        digest.update(name.encode("utf-8"))
+        digest.update(package.version.encode("utf-8"))
+        digest.update((package.root / "tavik.toml").read_bytes())
+        for source_file in sorted(package.root.rglob("*.tvk")):
+            digest.update(str(source_file.relative_to(package.root)).encode("utf-8"))
+            digest.update(source_file.read_bytes())
+    digest.update(json.dumps(options, sort_keys=True).encode("utf-8"))
+    digest.update(str(src.resolve()).encode("utf-8"))
+    return digest.hexdigest()
+
+
 def cmd_project_build(args):
-    root = Path(args.root)
+    root = Path(getattr(args, "root", "."))
     try:
+        packages, lock_path, _lock_changed = write_lockfile(root)
         manifest = load_manifest(root / "tavik.toml")
     except ManifestError as exc:
         print(f"tavik: {exc}", file=sys.stderr)
@@ -330,31 +385,118 @@ def cmd_project_build(args):
     build = manifest.get("build", {})
     src = root / build.get("entry", "src/main.tvk")
     output = root / "build" / pkg["name"]
-    source = _read(str(src))
-    opt = args.opt or ("-O0" if build.get("optimization", "debug") == "debug" else "-O2")
+    profile = getattr(args, "profile", None)
+    optimization = profile or build.get("optimization", "debug")
+    opt = _optimization_for(profile, args.opt) if profile or args.opt else ("-O0" if optimization == "debug" else "-O2")
+    backend = getattr(args, "backend", "llvm")
+    target = getattr(args, "target", None)
     try:
-        built = build_native(source, output, clang=args.clang, optimization=opt, target=args.target,
-                             file=str(src), backend=getattr(args, "backend", "llvm"))
-        print(f"built package {pkg['name']} {pkg['version']}: {built}")
+        source = _read(str(src))
+    except FileNotFoundError as exc:
+        print(f"tavik: file not found: {exc}", file=sys.stderr)
+        return 2
+    fingerprint = _build_fingerprint(
+        source,
+        src,
+        packages,
+        {
+            "compiler": __version__,
+            "optimization": opt,
+            "backend": backend,
+            "target": target or "host",
+        },
+    )
+    state_path = root / ".tavik" / "build-state.json"
+    state: dict = {"schema": 1, "builds": {}}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("builds"), dict):
+                state = loaded
+        except (json.JSONDecodeError, OSError):
+            pass
+    build_key = f"{pkg['name']}:{backend}:{target or 'host'}:{opt}"
+    if not getattr(args, "force", False) and output.is_file() and state["builds"].get(build_key) == fingerprint:
+        print(f"built package {pkg['name']} {pkg['version']}: {output} (cached)")
         return 0
+    try:
+        built = build_native(
+            source,
+            output,
+            clang=args.clang,
+            optimization=opt,
+            target=target,
+            file=str(src),
+            backend=backend,
+        )
     except ToolchainError as exc:
         print(f"tavik build: {exc}", file=sys.stderr)
         return 1
+    state["builds"][build_key] = fingerprint
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"built package {pkg['name']} {pkg['version']}: {built}")
+    return 0
 
 
 def cmd_pkg_tree(args):
+    manifest_path = Path(args.manifest)
+    root = manifest_path.parent if manifest_path.name == "tavik.toml" else Path(".")
     try:
-        m = load_manifest(args.manifest)
+        packages = resolve_project(root)
+        manifest = load_manifest(root / "tavik.toml")
     except ManifestError as exc:
         print(f"tavik pkg: {exc}", file=sys.stderr)
         return 2
-    print(f"{m['package']['name']} v{m['package']['version']}")
-    deps = m.get("dependencies", {})
-    if not deps:
+    root_name = manifest["package"]["name"]
+
+    def render(package, prefix: str, connector: str) -> None:
+        suffix = "" if package.name == root_name else f" ({package.source})"
+        print(f"{prefix}{connector}{package.name} v{package.version}{suffix}")
+        children = [packages[name] for name in package.dependencies]
+        for index, child in enumerate(children):
+            last = index == len(children) - 1
+            render(child, prefix + ("    " if last else "│   "), "└── " if last else "├── ")
+
+    render(packages[root_name], "", "")
+    if not packages[root_name].dependencies:
         print("└── (no external dependencies)")
-    else:
-        for name, spec in sorted(deps.items()):
-            print(f"├── {name} = {spec}")
+    return 0
+
+
+def cmd_pkg_resolve(args):
+    root = Path(args.root)
+    try:
+        packages, lock_path, changed = write_lockfile(root)
+    except ManifestError as exc:
+        print(f"tavik pkg: {exc}", file=sys.stderr)
+        return 2
+    status = "wrote" if changed else "up to date:"
+    print(f"resolved {len(packages)} package(s); {status} {lock_path}")
+    return 0
+
+
+def cmd_pkg_add(args):
+    root = Path(args.root)
+    try:
+        manifest_path = add_path_dependency(root, args.name, args.path, args.version)
+        packages, lock_path, _changed = write_lockfile(root)
+    except ManifestError as exc:
+        print(f"tavik pkg: {exc}", file=sys.stderr)
+        return 2
+    print(f"added dependency '{args.name}' to {manifest_path} ({len(packages)} package(s), {lock_path})")
+    return 0
+
+
+def cmd_pkg_remove(args):
+    root = Path(args.root)
+    try:
+        manifest_path = remove_dependency(root, args.name)
+        packages, lock_path, _changed = write_lockfile(root)
+    except ManifestError as exc:
+        print(f"tavik pkg: {exc}", file=sys.stderr)
+        return 2
+    print(f"removed dependency '{args.name}' from {manifest_path} ({len(packages)} package(s), {lock_path})")
     return 0
 
 
@@ -397,7 +539,7 @@ def main(argv=None):
     q = sub.add_parser("run", help="run a program in the reference interpreter or optional bytecode VM")
     q.add_argument("file"); q.add_argument("--entry", default="main"); q.add_argument("--engine", choices=["interpreter", "vm"], default="interpreter"); q.add_argument("--show-result", action="store_true"); q.set_defaults(func=cmd_run)
     q = sub.add_parser("build", help="compile a .tvk source file or project to a native executable")
-    q.add_argument("file", nargs="?"); q.add_argument("-o", "--output"); q.add_argument("--clang", default="clang"); q.add_argument("--opt", choices=["-O0", "-O1", "-O2", "-O3"]); q.add_argument("--target"); q.add_argument("--backend", choices=["llvm", "c"], default="llvm"); q.set_defaults(func=cmd_build)
+    q.add_argument("file", nargs="?"); q.add_argument("-o", "--output"); q.add_argument("--clang", default="clang"); q.add_argument("--opt", choices=["-O0", "-O1", "-O2", "-O3"]); q.add_argument("--target"); q.add_argument("--backend", choices=["llvm", "c"], default="llvm"); q.add_argument("--profile", choices=["debug", "release"]); q.add_argument("--force", action="store_true"); q.set_defaults(func=cmd_build)
     q = sub.add_parser("emit-llvm", help="emit LLVM IR for the supported source subset")
     q.add_argument("file"); q.add_argument("-o", "--output"); q.add_argument("--clang", default="clang"); q.add_argument("--opt", choices=["-O0", "-O1", "-O2", "-O3"], default="-O2"); q.add_argument("--backend", choices=["llvm", "c"], default="llvm"); q.set_defaults(func=cmd_llvm)
     q = sub.add_parser("emit", help="emit intermediate output (llvm or mir)")
@@ -409,15 +551,21 @@ def main(argv=None):
     q.add_argument("file"); q.add_argument("--json", action="store_true"); q.add_argument("--format", choices=["text", "json"], default="text"); q.set_defaults(func=cmd_lint)
     q = sub.add_parser("test", help="run test_* functions with the reference interpreter")
     q.add_argument("files", nargs="*"); q.add_argument("--format", choices=["text", "json"], default="text"); q.set_defaults(func=cmd_test)
+    q = sub.add_parser("lsp", help="run the Tavik language server over stdio")
+    q.add_argument("--stdio", action="store_true", help="use stdio transport (default)")
+    q.set_defaults(func=cmd_lsp)
     q = sub.add_parser("doctor", help="inspect local compiler toolchain")
     q.set_defaults(func=cmd_doctor)
     q = sub.add_parser("init", aliases=["new"], help="create a new Tavik project")
     q.add_argument("name"); q.add_argument("--path", default="."); q.set_defaults(func=cmd_init)
-    q = sub.add_parser("pkg", help="package manifest commands")
+    q = sub.add_parser("pkg", help="package manifest and local dependency commands")
     pkgsub = q.add_subparsers(dest="pkg_command", required=True)
     t = pkgsub.add_parser("tree"); t.add_argument("--manifest", default="tavik.toml"); t.set_defaults(func=cmd_pkg_tree)
+    r = pkgsub.add_parser("resolve"); r.add_argument("--root", default="."); r.set_defaults(func=cmd_pkg_resolve)
+    a = pkgsub.add_parser("add"); a.add_argument("name"); a.add_argument("--path", required=True); a.add_argument("--version"); a.add_argument("--root", default="."); a.set_defaults(func=cmd_pkg_add)
+    rm = pkgsub.add_parser("remove"); rm.add_argument("name"); rm.add_argument("--root", default="."); rm.set_defaults(func=cmd_pkg_remove)
     q = sub.add_parser("project-build", help="build the package in tavik.toml")
-    q.add_argument("--root", default="."); q.add_argument("--clang", default="clang"); q.add_argument("--target"); q.add_argument("--opt", choices=["-O0", "-O1", "-O2", "-O3"]); q.add_argument("--backend", choices=["llvm", "c"], default="llvm"); q.set_defaults(func=cmd_project_build)
+    q.add_argument("--root", default="."); q.add_argument("--clang", default="clang"); q.add_argument("--target"); q.add_argument("--opt", choices=["-O0", "-O1", "-O2", "-O3"]); q.add_argument("--backend", choices=["llvm", "c"], default="llvm"); q.add_argument("--profile", choices=["debug", "release"]); q.add_argument("--force", action="store_true"); q.set_defaults(func=cmd_project_build)
     q = sub.add_parser("explain", help="explain a diagnostic code")
     q.add_argument("code"); q.set_defaults(func=cmd_explain)
     q = sub.add_parser("clean", help="remove project build artifacts (build/, .tavik/)")

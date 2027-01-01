@@ -1,0 +1,65 @@
+import std::io
+
+struct Point { x: i32, y: i32 }
+enum Maybe<T> { Nothing, Just(T) }
+
+trait Show {
+    fn show(self: &Self) -> String !{}
+}
+
+impl Show for Point {
+    fn show(self: &Self) -> String !{} {
+        return "point"
+    }
+}
+
+fn render<T: Show>(value: T) -> String !{} {
+    return value.show()
+}
+
+fn bump(inout n: i32) -> Unit !{} {
+    n += 1
+}
+
+fn add_x(viewmut p: Point, amount: i32) -> Unit !{} {
+    p.x += amount
+}
+
+fn unwrap_or<T>(value: Maybe<T>, fallback: T) -> T !{} {
+    match value {
+        Maybe.Nothing => { return fallback }
+        Maybe.Just(inner) => { return inner }
+    }
+}
+
+fn test_generics_traits_and_borrows() -> Unit !{} {
+    var p: Point = Point(x: 1, y: 2)
+    add_x(p, 4)
+    assert(p.x == 5)
+    assert(render(p) == "point")
+    var n: i32 = 3
+    bump(n)
+    assert(n == 4)
+    let present: Maybe<i32> = Maybe.Just(9)
+    let missing: Maybe<i32> = Maybe.Nothing
+    assert(unwrap_or(present, 0) == 9)
+    assert(unwrap_or(missing, 7) == 7)
+}
+
+fn test_option_and_pattern_matching() -> Unit !{} {
+    let present: Option<i32> = some(5)
+    let missing: Option<i32> = none
+    assert(present == some(5))
+    assert(present != missing)
+    let nested: Option<Option<i32>> = some(some(42))
+    match nested {
+        none => { assert(false) }
+        some(none) => { assert(false) }
+        some(some(value)) => { assert(value == 42) }
+    }
+    let pair: Tuple<i32, Text> = (3, "ok")
+    match pair {
+        (x, label) if x == 3 => { assert(label == "ok") }
+        (x, label) => { assert(false) }
+    }
+}

@@ -23,6 +23,9 @@ class FieldDecl(Node):
 class ShapeDecl(Node):
     name: str
     fields: list[FieldDecl]
+    type_params: list[str] = field(default_factory=list)
+    type_bounds: dict[str, list[str]] = field(default_factory=dict)
+    is_public: bool = False
 
 @dataclass
 class EnumVariant(Node):
@@ -33,17 +36,26 @@ class EnumVariant(Node):
 class EnumDecl(Node):
     name: str
     variants: list[EnumVariant] = field(default_factory=list)
+    type_params: list[str] = field(default_factory=list)
+    type_bounds: dict[str, list[str]] = field(default_factory=dict)
+    is_public: bool = False
 
 @dataclass
 class MatchPattern(Node):
     enum_name: str | None
     variant: str | None
     bindings: list[str] = field(default_factory=list)
+    kind: str = "variant"  # variant, wildcard, binding, literal, tuple
+    literal: Any = None
+    literal_type: str | None = None
+    items: list["MatchPattern"] = field(default_factory=list)
+    name: str | None = None
 
 @dataclass
 class MatchArm(Node):
     pattern: MatchPattern
     body: list[Node]
+    guard: Node | None = None
 
 @dataclass
 class MatchStmt(Node):
@@ -69,6 +81,9 @@ class FunctionDecl(Node):
     body: list[Node] = field(default_factory=list)
     body_start: int = 0
     body_end: int = 0
+    type_params: list[str] = field(default_factory=list)
+    type_bounds: dict[str, list[str]] = field(default_factory=dict)
+    is_public: bool = False
 
 @dataclass
 class LetStmt(Node):
@@ -150,6 +165,11 @@ class SomeExpr(Node):
 
 
 @dataclass
+class TupleExpr(Node):
+    items: list[Node]
+
+
+@dataclass
 class Between(Node):
     value: Node
     lower: Node
@@ -160,3 +180,20 @@ class Between(Node):
 class WhileStmt(Node):
     condition: Node
     body: list[Node]
+
+
+@dataclass
+class TraitDecl(Node):
+    name: str
+    methods: list[FunctionDecl] = field(default_factory=list)
+    is_public: bool = False
+
+
+@dataclass
+class ImplDecl(Node):
+    trait_name: str | None
+    for_type: str
+    methods: list[FunctionDecl] = field(default_factory=list)
+    type_params: list[str] = field(default_factory=list)
+    type_bounds: dict[str, list[str]] = field(default_factory=dict)
+    is_public: bool = False

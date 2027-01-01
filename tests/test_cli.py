@@ -36,6 +36,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["status"], "pass")
         self.assertTrue(all(item["status"] == "pass" for item in payload["results"]))
 
+    def test_language_0_3_test_file_runs_through_cli(self):
+        proc = run_cli("test", str(ROOT / "tests/language_0_3_test.tvk"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("2 passed, 0 failed", proc.stdout)
+
     def test_failing_assert_test_returns_nonzero(self):
         source = "fn test_bad() -> Unit !{} {\n assert(false)\n}\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,6 +87,20 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("@main", proc.stdout)
         self.assertNotIn("#include", proc.stdout)
+
+    def test_build_profile_flags_compile_and_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for profile in ("debug", "release"):
+                out = Path(tmp) / f"hello_{profile}"
+                proc = run_cli(
+                    "build", str(ROOT / "examples/hello.tvk"),
+                    "--profile", profile, "-o", str(out),
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("built", proc.stdout)
+                executed = subprocess.run([str(out)], capture_output=True, text=True, check=False)
+                self.assertEqual(executed.returncode, 0, executed.stderr)
+                self.assertEqual(executed.stdout.strip(), "Hello from Tavik!")
 
     def test_doctor_reports_direct_backend(self):
         proc = run_cli("doctor")

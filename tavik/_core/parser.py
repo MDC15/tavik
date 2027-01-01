@@ -72,23 +72,41 @@ class Parser:
         self.skip_nl()
         start = self.current.start
         while not self.at("EOF"):
+            is_public = False
+            if self.at_word("pub"):
+                self.advance()
+                is_public = True
             if self.at_word("shape"):
-                declarations.append(self.parse_shape())
+                decl = self.parse_shape()
             elif self.at_word("enum"):
-                declarations.append(self.parse_enum())
+                decl = self.parse_enum()
             elif self.at_word("fn"):
-                declarations.append(self.parse_function())
+                decl = self.parse_function()
+            elif self.at_word("trait"):
+                decl = self.parse_trait()
+            elif self.at_word("impl"):
+                decl = self.parse_impl()
             elif self.at_word("layout"):
                 raise ParseError("layout declarations are reserved but not executable in Tavik 0.1", self.current)
             elif self.at_word("app") or self.at_word("foreign"):
                 raise ParseError("app/foreign declarations are not implemented in Tavik 0.1", self.current)
             else:
                 raise ParseError("expected a top-level shape or fn declaration", self.current)
+            if is_public and hasattr(decl, "is_public"):
+                decl.is_public = True
+            declarations.append(decl)
             self.skip_nl()
         return ast.Program(start, self.current.end, declarations)
 
-    def parse_type(self) -> str:
+    def parse_qualified_name(self) -> str:
         name = str(self.expect("IDENT").value)
+        while self.at("."):
+            self.advance()
+            name += "." + str(self.expect("IDENT").value)
+        return name
+
+    def parse_type(self) -> str:
+        name = self.parse_qualified_name()
         if self.at("<"):
             self.advance()
             args = [self.parse_type()]
@@ -99,9 +117,32 @@ class Parser:
             return f"{name}<{', '.join(args)}>"
         return name
 
+    def parse_type_params(self) -> tuple[list[str], dict[str, list[str]]]:
+        if not self.at("<"):
+            return [], {}
+        self.advance()
+        params: list[str] = []
+        bounds: dict[str, list[str]] = {}
+        while True:
+            param = str(self.expect("IDENT").value)
+            params.append(param)
+            if self.at(":"):
+                self.advance()
+                names = [self.parse_qualified_name()]
+                while self.at("+"):
+                    self.advance()
+                    names.append(self.parse_qualified_name())
+                bounds[param] = names
+            if not self.at(","):
+                break
+            self.advance()
+        self.expect(">")
+        return params, bounds
+
     def parse_shape(self) -> ast.ShapeDecl:
         start = self.expect_word("shape").start
         name = str(self.expect("IDENT").value)
+        type_params, type_bounds = self.parse_type_params()
         self.skip_nl()
         self.expect("{")
         self.skip_nl()
@@ -124,11 +165,12 @@ class Parser:
             else:
                 self.end_statement()
         end = self.expect("}").end
-        return ast.ShapeDecl(start, end, name, fields)
+        return ast.ShapeDecl(start, end, name, fields, type_params, type_bounds)
 
     def parse_enum(self) -> ast.EnumDecl:
         start = self.expect_word("enum").start
         name = str(self.expect("IDENT").value)
+        type_params, type_bounds = self.parse_type_params()
         self.skip_nl()
         self.expect("{")
         self.skip_nl()
@@ -153,11 +195,92 @@ class Parser:
             else:
                 self.end_statement()
         end = self.expect("}").end
-        return ast.EnumDecl(start, end, name, variants)
+        return ast.EnumDecl(start, end, name, variants, type_params, type_bounds)
+
+    def parse_trait(self) -> ast.TraitDecl:
+        start = self.expect_word("trait").start
+        name = str(self.expect("IDENT").value)
+        self.skip_nl()
+        self.expect("{")
+        self.skip_nl()
+        methods: list[ast.FunctionDecl] = []
+        while not self.at("}"):
+            mstart = self.expect_word("fn").start
+            mname = str(self.expect("IDENT").value)
+            type_params, type_bounds = self.parse_type_params()
+            self.expect("(")
+            params: list[ast.Param] = []
+            if not self.at(")"):
+                while True:
+                    pstart = self.current.start
+                    mode = "own"
+                    if self.current.kind == "IDENT" and self.current.value in {"own", "view", "viewmut", "share", "inout"}:
+                        mode = str(self.advance().value)
+                    pname = str(self.expect("IDENT").value)
+                    self.expect(":")
+                    ptype = self.parse_type()
+                    params.append(ast.Param(pstart, self.current.start, pname, ptype, mode))
+                    if not self.at(","):
+                        break
+                    self.advance()
+            self.expect(")")
+            return_type = "Unit"
+            if self.at_word("returns"):
+                self.advance()
+                return_type = self.parse_type()
+            effects: set[str] = set()
+            failures: set[str] = set()
+            if self.at_word("uses"):
+                self.advance()
+                while True:
+                    effects.add(str(self.expect("IDENT").value))
+                    if not self.at(","):
+                        break
+                    self.advance()
+            if self.at_word("fails"):
+                self.advance()
+                while True:
+                    failures.add(str(self.expect("IDENT").value))
+                    if not self.at("|"):
+                        break
+                    self.advance()
+            mend = self.current.start
+            methods.append(ast.FunctionDecl(
+                mstart, mend, mname, params, return_type, effects, failures,
+                None, [], [], [], mend, mend, type_params, type_bounds,
+            ))
+            if self.at(";"):
+                self.advance()
+            self.skip_nl()
+        end = self.expect("}").end
+        return ast.TraitDecl(start, end, name, methods)
+
+    def parse_impl(self) -> ast.ImplDecl:
+        start = self.expect_word("impl").start
+        type_params, type_bounds = self.parse_type_params()
+        first = self.parse_type()
+        trait_name: str | None = None
+        for_type = first
+        if self.at_word("for"):
+            self.advance()
+            trait_name = first
+            for_type = self.parse_type()
+        elif type_params:
+            raise ParseError("generic inherent impl blocks are not supported", self.current)
+        self.skip_nl()
+        self.expect("{")
+        self.skip_nl()
+        methods: list[ast.FunctionDecl] = []
+        while not self.at("}"):
+            methods.append(self.parse_function())
+            self.skip_nl()
+        end = self.expect("}").end
+        return ast.ImplDecl(start, end, trait_name, for_type, methods, type_params, type_bounds)
 
     def parse_function(self) -> ast.FunctionDecl:
         start = self.expect_word("fn").start
         name = str(self.expect("IDENT").value)
+        type_params, type_bounds = self.parse_type_params()
         self.expect("(")
         params: list[ast.Param] = []
         if not self.at(")"):
@@ -224,7 +347,8 @@ class Parser:
         body_start = self.current.start
         body, close = self.parse_block_contents()
         return ast.FunctionDecl(start, close.end, name, params, return_type, effects, failures,
-                                 within_ns, requires, ensures, body, body_start, close.start)
+                                 within_ns, requires, ensures, body, body_start, close.start, type_params,
+                                 type_bounds)
 
     def parse_block_contents(self) -> tuple[list[ast.Node], Token]:
         body: list[ast.Node] = []
@@ -341,29 +465,16 @@ class Parser:
         arms: list[ast.MatchArm] = []
         while not self.at("}") and not self.at("EOF"):
             arm_start = self.current.start
-            if self.at("IDENT", "_"):
+            pattern = self.parse_pattern()
+            guard = None
+            if self.at_word("if"):
                 self.advance()
-                pattern = ast.MatchPattern(arm_start, self.current.start, None, None, [])
-            else:
-                enum_name = str(self.expect("IDENT").value)
-                self.expect(".")
-                variant = str(self.expect("IDENT").value)
-                bindings: list[str] = []
-                if self.at("("):
-                    self.advance()
-                    if not self.at(")"):
-                        while True:
-                            bindings.append(str(self.expect("IDENT").value))
-                            if not self.at(","):
-                                break
-                            self.advance()
-                    self.expect(")")
-                pattern = ast.MatchPattern(arm_start, self.current.start, enum_name, variant, bindings)
+                guard = self.parse_expression()
             self.expect("=>")
             self.skip_nl()
             self.expect("{")
             body, close = self.parse_block_contents()
-            arms.append(ast.MatchArm(arm_start, close.end, pattern, body))
+            arms.append(ast.MatchArm(arm_start, close.end, pattern, body, guard))
             if self.at(","):
                 self.advance()
             self.skip_nl()
@@ -371,6 +482,87 @@ class Parser:
                 self.skip_nl()
         close = self.expect("}")
         return ast.MatchStmt(start, close.end, value, arms)
+
+    def parse_pattern(self) -> ast.MatchPattern:
+        start = self.current.start
+        if self.at("IDENT", "_"):
+            self.advance()
+            return ast.MatchPattern(start, self.current.start, None, None, [], kind="wildcard")
+        if self.at("("):
+            self.advance()
+            items = [self.parse_pattern()]
+            while self.at(","):
+                self.advance()
+                if self.at(")"):
+                    break
+                items.append(self.parse_pattern())
+            close = self.expect(")")
+            if len(items) == 1:
+                return items[0]
+            return ast.MatchPattern(start, close.end, None, None, [], kind="tuple", items=items)
+        if self.at("-") or self.at("NUMBER") or self.at("STRING"):
+            negative = False
+            if self.at("-"):
+                negative = True
+                self.advance()
+            tok = self.current
+            if tok.kind == "NUMBER":
+                self.advance()
+                value, suffix = tok.value
+                if suffix:
+                    raise ParseError("quantity suffixes are not supported in match patterns", tok)
+                if negative:
+                    value = -value
+                typ = "Float" if isinstance(value, float) else "Int"
+                return ast.MatchPattern(start, tok.end, None, None, [], kind="literal", literal=value, literal_type=typ)
+            if not negative and tok.kind == "STRING":
+                self.advance()
+                return ast.MatchPattern(start, tok.end, None, None, [], kind="literal", literal=tok.value, literal_type="Text")
+            raise ParseError("expected numeric or string literal pattern", tok)
+        if self.at("IDENT") and self.current.value in {"true", "false"}:
+            tok = self.advance()
+            return ast.MatchPattern(start, tok.end, None, None, [], kind="literal",
+                                    literal=tok.value == "true", literal_type="Bool")
+        if self.at("IDENT") and self.current.value == "none":
+            tok = self.advance()
+            return ast.MatchPattern(start, tok.end, None, None, [], kind="literal", literal=None, literal_type="None")
+        if self.at("IDENT"):
+            name = str(self.advance().value)
+            if name in {"some", "ok", "err"} and self.at("("):
+                self.advance()
+                items: list[ast.MatchPattern] = []
+                if not self.at(")"):
+                    while True:
+                        items.append(self.parse_pattern())
+                        if not self.at(","):
+                            break
+                        self.advance()
+                close = self.expect(")")
+                bindings = [item.name for item in items if item.kind == "binding" and item.name]
+                return ast.MatchPattern(start, close.end, None, None, bindings,
+                                        kind="constructor", items=items, name=name)
+            if self.at("."):
+                parts = [name]
+                while self.at("."):
+                    self.advance()
+                    parts.append(str(self.expect("IDENT").value))
+                variant = parts[-1]
+                enum_name = ".".join(parts[:-1])
+                items: list[ast.MatchPattern] = []
+                if self.at("("):
+                    self.advance()
+                    if not self.at(")"):
+                        while True:
+                            items.append(self.parse_pattern())
+                            if not self.at(","):
+                                break
+                            self.advance()
+                    self.expect(")")
+                bindings = [item.name for item in items if item.kind == "binding" and item.name]
+                end = items[-1].end if items else self.current.start
+                return ast.MatchPattern(start, end, enum_name, variant, bindings, kind="variant", items=items)
+            return ast.MatchPattern(start, self.current.start, None, None, [], kind="binding", name=name)
+        raise ParseError("expected match pattern", self.current)
 
     def parse_expression(self, min_prec: int = 0, stop_words: set[str] | None = None) -> ast.Node:
         stop_words = stop_words or set()
@@ -452,6 +644,15 @@ class Parser:
         if tok.kind == "(":
             self.advance()
             expr = self.parse_expression()
+            if self.at(","):
+                items = [expr]
+                while self.at(","):
+                    self.advance()
+                    if self.at(")"):
+                        break
+                    items.append(self.parse_expression())
+                close = self.expect(")")
+                return ast.TupleExpr(tok.start, close.end, items)
             self.expect(")")
             return expr
         raise ParseError("expected expression", tok)

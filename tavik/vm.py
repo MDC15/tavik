@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 from ._core import ast
+from .stdlib_ops import call_math, call_string, utf8_len
 
 class VMCompileError(Exception): pass
 class VMRuntimeError(Exception): pass
@@ -196,8 +197,18 @@ class TavikVM:
     def call(self, name: str, args: list[Any]):
         if name == "min": return min(args)
         if name == "max": return max(args)
-        if name == "len": return len(args[0])
+        if name == "len": return utf8_len(args[0])
         if name == "abs": return abs(args[0])
+        if name.startswith("string."):
+            try:
+                return call_string(name.split(".", 1)[1], args)
+            except (ValueError, IndexError, TypeError) as exc:
+                raise VMRuntimeError(str(exc)) from exc
+        if name.startswith("math."):
+            try:
+                return call_math(name.split(".", 1)[1], args)
+            except (ValueError, IndexError, TypeError) as exc:
+                raise VMRuntimeError(str(exc)) from exc
         if name == "assert":
             if len(args) != 1: raise VMRuntimeError("assert expects one argument")
             if not args[0]: raise VMRuntimeError("assertion failed")
@@ -276,7 +287,7 @@ class TavikVM:
                 elif op == "RET_UNIT": return None
                 else: raise VMRuntimeError(f"unknown opcode '{op}'")
             return None
-        except (IndexError, ZeroDivisionError, TypeError) as exc:
+        except (IndexError, ZeroDivisionError, TypeError, ValueError, OverflowError) as exc:
             raise VMRuntimeError(f"invalid VM operation in {name}: {exc}") from exc
         finally:
             self.depth -= 1

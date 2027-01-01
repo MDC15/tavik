@@ -406,6 +406,77 @@ class BorrowCheckTests(unittest.TestCase):
         )
         self.assertIn("OWNERSHIP_USE_AFTER_MOVE_001", codes(source))
 
+    def test_generic_borrowed_parameters_cannot_move_or_escape(self):
+        escape = (
+            "fn leak<T>(view p: T) returns T { return p }\n"
+            "fn main() { }\n"
+        )
+        self.assertIn("OWNERSHIP_BORROW_ESCAPE_001", codes(escape))
+        move = (
+            "fn consume<T>(own p: T) returns T { return p }\n"
+            "fn relay<T>(view p: T) returns T { return consume(p) }\n"
+            "fn main() { }\n"
+        )
+        self.assertIn("OWNERSHIP_MOVE_BORROWED_001", codes(move))
+        ok = (
+            "fn inspect<T>(view p: T) returns Int { return 1 }\n"
+            "fn relay<T>(view p: T) returns Int { return inspect(p) }\n"
+            "fn main() { }\n"
+        )
+        self.assertEqual(codes(ok), set())
+
+    def test_loop_reinitialization_and_branch_reinitialization(self):
+        source = (
+            "shape Actor { health: Int }\n"
+            "fn consume(own a: Actor) returns Int { return a.health }\n"
+            "fn main(flag: Bool) {\n"
+            "  var a = Actor(health: 1)\n"
+            "  var i = 0\n"
+            "  while i < 3 {\n"
+            "    let value = consume(a)\n"
+            "    a = Actor(health: value + 1)\n"
+            "    i = i + 1\n"
+            "  }\n"
+            "  if flag { consume(a) } else { print(a.health) }\n"
+            "  a = Actor(health: 9)\n"
+            "  print(a.health)\n"
+            "}\n"
+        )
+        self.assertEqual(codes(source), set())
+
+    def test_interprocedural_borrow_boundaries(self):
+        source = (
+            "shape Inner { n: Int }\n"
+            "shape Pair { left: Inner, right: Inner }\n"
+            "fn read(view p: Pair) returns Int { return p.left.n }\n"
+            "fn relay(view p: Pair) returns Int { return read(p) }\n"
+            "fn bump(viewmut p: Pair) { p.left.n = p.left.n + 1 }\n"
+            "fn bump_twice(viewmut p: Pair) { bump(p); bump(p) }\n"
+            "fn main() {\n"
+            "  var p = Pair(left: Inner(n: 1), right: Inner(n: 2))\n"
+            "  bump_twice(p)\n"
+            "  print(relay(p))\n"
+            "}\n"
+        )
+        self.assertEqual(codes(source), set())
+
+        nested_escape = (
+            "shape Inner { n: Int }\n"
+            "shape Pair { left: Inner, right: Inner }\n"
+            "fn pick(view p: Pair) returns Inner { return p.left }\n"
+            "fn main() { }\n"
+        )
+        self.assertIn("OWNERSHIP_BORROW_ESCAPE_001", codes(nested_escape))
+
+        forward_to_own = (
+            "shape Actor { health: Int }\n"
+            "fn consume(own a: Actor) { }\n"
+            "fn forward(view a: Actor) { consume(a) }\n"
+            "fn outer(view a: Actor) { forward(a) }\n"
+            "fn main() { }\n"
+        )
+        self.assertIn("OWNERSHIP_MOVE_BORROWED_001", codes(forward_to_own))
+
     def test_valid_whole_program_has_no_diagnostics(self):
         source = (
             "shape Actor { health: Int, name: Text }\n"

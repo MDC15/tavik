@@ -12,9 +12,9 @@ accesses, and no reference may outlive its owner.
 each bootstrap AST function (integrated into `frontend.compile_source`):
 
 - Statement CFG generation for `if`/`else`, `while` back-edges, returns,
-  `arena` blocks, branches and lexical scopes.
+  `match`, `if let`, `arena` blocks, branches and lexical scopes.
 - Ownership state tracks moved places and active shared/exclusive loans across
-  control-flow joins and loops.
+  control-flow joins, loop back-edges and nested calls.
 - Diagnostics: `OWNERSHIP_USE_AFTER_MOVE_001`,
   `OWNERSHIP_MOVE_BORROWED_001`, `OWNERSHIP_BORROW_ALIAS_001`,
   `OWNERSHIP_BORROW_ESCAPE_001`, `OWNERSHIP_BORROW_TEMP_001`,
@@ -29,10 +29,34 @@ each bootstrap AST function (integrated into `frontend.compile_source`):
   bindings are immutable views of extracted payloads.
 - Branch merge: a value possibly moved on one branch is unavailable after the
   join; loop-carried moves are rejected on the back-edge.
-- Borrowed parameter boundaries: `view`/`share` are shared loans,
-  `viewmut`/`inout` exclusive mutable places; borrowed parameters cannot be
-  moved into `own` parameters or returned; mutation through `view` is rejected.
+- Interprocedural call boundaries: call arguments are checked against callee
+  parameter signatures (`own`, `view`, `viewmut`, `share`, `inout`). Shared
+  and exclusive loans conflict when overlapping, moved values cannot be passed
+  while borrowed, borrowed parameters cannot be moved into `own` parameters or
+  returned, and mutation through a shared `view` is rejected. Borrowed trait
+  receivers and forwarded borrowed parameters use the same call-boundary rules.
+- Generic parameters are conservatively treated as potentially owning when
+  copied out of a borrowed parameter: returning or moving a borrowed `T` is
+  rejected, while forwarding a borrowed `T` to another `view` parameter is
+  allowed. Pattern bindings derived from a borrowed parameter inherit strict
+  borrow tracking.
+- Lifetime/borrow behavior is call-scoped: every borrowed argument loan ends at
+  the call boundary; there are no first-class reference values to store, return
+  or capture, so escape safety is enforced by the signature-aware analysis and
+  return checks.
 - Reassignment of a moved mutable local reinitializes it.
+
+## Native lowering of call-scoped borrows
+
+LLVM lowering (`tavik/llvm_backend.py`) accepts borrowed parameters proven safe
+by the analysis: borrowed parameters arrive as pointers to the caller's place,
+MIR calls carry the caller place `(root, field-path)` for every borrowed
+argument, and loads/stores through the parameter operate on the caller's
+storage. This covers scalars, structs, nested field places, forwarding a
+borrowed parameter to another borrowed parameter, and borrowed trait receivers
+(`self: &Self`, `self: &mut Self`). The interpreter mirrors mutation with
+`Cell`/`FieldCell` bindings, and tests compare interpreter and native output.
+The legacy C backend still rejects borrowed parameter modes explicitly.
 
 The utility layer `tavik/_core/ownership.py` additionally provides
 scope-bound borrow tokens, overlap checks for parent/child place paths, linear
@@ -40,15 +64,18 @@ scope-bound borrow tokens, overlap checks for parent/child place paths, linear
 
 ## Limitations
 
-`OWNERSHIP_*` analysis is a single-function, statement-level CFG pass; it does
-not implement Rust-style region/lifetime inference, interprocedural loan
-propagation, closures, self-referential types, pinning, Send/Sync, async
-cancellation safety, or safe FFI pointer contracts. Native LLVM lowering
-currently accepts owned scalar, struct, `Option<T>`, `Result<T, E>` and enum
-values (excluding recursive enum layouts); the legacy C backend accepts scalars
-only. Both reject borrowed function parameters with an explicit backend
-diagnostic rather than pretending to preserve borrow semantics.
+`OWNERSHIP_*` analysis is a statement-level CFG pass with signature-aware call
+boundary checks and return-escape validation. It does not implement Rust-style
+region/lifetime annotations, inferred lifetimes on returned references,
+interprocedural loan summaries for stored references, closures capturing
+references, self-referential types, pinning, Send/Sync, async cancellation
+safety, or safe FFI pointer contracts. Borrowed parameters are limited to
+call-scoped uses; references cannot be returned, stored in aggregates, or
+outlive the call. Native LLVM lowers owned scalar/struct/`Option<T>`/`Result<T,
+E>`/enum values (excluding recursive enum layouts) and call-scoped borrowed
+parameters; the legacy C backend accepts scalars and Option lowerings only and
+rejects borrowed parameters explicitly.
 
 No project should claim memory safety guarantees stronger than those explicitly
-validated by the 0.2 subset. Full borrow checking and lifetime inference remain
-a release gate for 1.0.
+validated by the current subset. Full region/lifetime inference and a proven
+borrow checker remain a release gate for 1.0.

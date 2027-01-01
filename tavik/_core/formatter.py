@@ -102,13 +102,9 @@ class Formatter:
         if isinstance(node, ast.MatchStmt):
             lines = [f"{pad}match {self.expr(node.value)} {{"]
             for arm in node.arms:
-                pattern = arm.pattern
-                if pattern.variant is None:
-                    text = "_"
-                else:
-                    text = f"{pattern.enum_name}.{pattern.variant}"
-                    if pattern.bindings:
-                        text += f"({', '.join(pattern.bindings)})"
+                text = self.pattern(arm.pattern)
+                if arm.guard is not None:
+                    text += f" if {self.expr(arm.guard)}"
                 lines.append(f"{pad}  {text} => {{")
                 for child in arm.body: lines.extend(self.stmt(child, depth + 2))
                 lines.append(f"{pad}  }}")
@@ -121,6 +117,32 @@ class Formatter:
             return lines
         raise ValueError(f"formatter does not support {type(node).__name__}")
 
+    def pattern(self, pattern: ast.MatchPattern) -> str:
+        if pattern.kind == "wildcard" or (pattern.variant is None and pattern.kind == "variant"):
+            return "_"
+        if pattern.kind == "binding":
+            return pattern.name or "_"
+        if pattern.kind == "literal":
+            if pattern.literal_type == "Text":
+                return json.dumps(pattern.literal, ensure_ascii=False)
+            if pattern.literal_type == "Bool":
+                return "true" if pattern.literal else "false"
+            if pattern.literal_type == "None":
+                return "none"
+            return str(pattern.literal)
+        if pattern.kind == "tuple":
+            return "(" + ", ".join(self.pattern(item) for item in pattern.items) + ")"
+        if pattern.kind == "constructor":
+            return f"{pattern.name}(" + ", ".join(self.pattern(item) for item in pattern.items) + ")"
+        if pattern.kind == "variant":
+            text = f"{pattern.enum_name}.{pattern.variant}"
+            if pattern.items:
+                text += "(" + ", ".join(self.pattern(item) for item in pattern.items) + ")"
+            elif pattern.bindings:
+                text += "(" + ", ".join(pattern.bindings) + ")"
+            return text
+        return "_"
+
     def expr(self, node: ast.Node, parent_prec: int = 0) -> str:
         if isinstance(node, ast.Literal):
             if node.type_name == "Text": return json.dumps(node.value, ensure_ascii=False)
@@ -129,6 +151,8 @@ class Formatter:
             if isinstance(node.value, Quantity): return str(node.value)
             return str(node.value)
         if isinstance(node, ast.Name): return node.value
+        if isinstance(node, ast.TupleExpr):
+            return "(" + ", ".join(self.expr(item) for item in node.items) + ")"
         if isinstance(node, ast.FieldAccess): return f"{self.expr(node.target, 6)}.{node.name}"
         if isinstance(node, ast.Call):
             args = []

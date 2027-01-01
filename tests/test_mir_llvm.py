@@ -117,15 +117,79 @@ fn main() -> i32 !{io} {
             proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
             self.assertEqual(proc.stdout.strip(), "Hello from Tavik!")
 
-    def test_borrow_parameter_rejected_by_llvm_backend(self):
+    def test_borrowed_parameters_match_interpreter_in_native(self):
         source = """
-shape Actor { health: Int }
-fn inspect(actor: &Actor) -> Int { return actor.health }
-fn main() -> Unit !{} {}
+import std::io
+
+struct Point { x: i32, y: i32 }
+struct Line { a: Point, b: Point }
+
+fn read_x(view p: Point) -> i32 !{} { return p.x }
+fn bump_x(viewmut p: Point) -> Unit !{} { p.x += 1 }
+fn bump_scalar(inout n: i32) -> Unit !{} { n += 2 }
+fn relay(viewmut l: Line) -> i32 !{} { bump_x(l.b); return l.b.x }
+fn inspect_amp(p: &Point) -> i32 !{} { return p.y }
+fn bump_amp(p: &mut Point) -> Unit !{} { p.y += 3 }
+
+fn main() -> i32 !{io} {
+    var l: Line = Line(a: Point(x: 1, y: 2), b: Point(x: 3, y: 4))
+    var n: i32 = 5
+    bump_scalar(n)
+    bump_x(l.a)
+    bump_amp(l.a)
+    io::println(l.a.x)
+    io::println(inspect_amp(l.a))
+    io::println(relay(l))
+    io::println(n)
+    return 0
+}
 """
+        expected = ["2", "5", "4", "7"]
+        checked = compile_source(source, "borrowed.tvk")
+        self.assertFalse([d for d in checked.diagnostics if d.severity == "error"])
+        interp_out: list[str] = []
+        Interpreter(checked.program, output=interp_out.append).run()
+        self.assertEqual(interp_out, expected)
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ToolchainError):
-                build_native(source, Path(tmp) / "x", file="x.tvk")
+            exe = build_native(source, Path(tmp) / "borrowed", file="borrowed.tvk")
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip().splitlines(), expected)
+
+    def test_borrowed_parameter_escape_and_mutation_are_rejected(self):
+        bad_sources = {
+            "return_borrow": (
+                "struct P { x: i32 }\n"
+                "fn leak(view p: P) -> P !{} { return p }\n"
+                "fn main() -> Unit !{} {}\n",
+                "OWNERSHIP_BORROW_ESCAPE_001",
+            ),
+            "move_borrow_into_own": (
+                "struct P { x: i32 }\n"
+                "fn consume(own p: P) -> i32 !{} { return p.x }\n"
+                "fn relay(view p: P) -> i32 !{} { return consume(p) }\n"
+                "fn main() -> Unit !{} {}\n",
+                "OWNERSHIP_MOVE_BORROWED_001",
+            ),
+            "mutate_view": (
+                "struct P { x: i32 }\n"
+                "fn bad(view p: P) -> Unit !{} { p.x = 2 }\n"
+                "fn main() -> Unit !{} {}\n",
+                "OWNERSHIP_MUTATION_001",
+            ),
+            "generic_return_borrow": (
+                "fn leak<T>(view p: T) -> T !{} { return p }\n"
+                "fn main() -> Unit !{} {}\n",
+                "OWNERSHIP_BORROW_ESCAPE_001",
+            ),
+        }
+        for name, (source, code) in bad_sources.items():
+            with self.subTest(case=name):
+                result = compile_source(source, name + ".tvk")
+                codes = [d.code for d in result.diagnostics if d.severity == "error"]
+                self.assertIn(code, codes)
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(ToolchainError):
+                        build_native(source, Path(tmp) / name, file=name + ".tvk")
 
     def test_assert_failure_aborts_native_binary(self):
         source = "fn main() -> i32 !{} {\n assert(1 == 2)\n return 0\n}\n"
@@ -290,20 +354,73 @@ fn main() -> Unit !{io} {
             proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
             self.assertEqual(proc.stdout.strip().splitlines(), interp_out)
 
-    def test_option_diagnostics_are_explicit(self):
-        cases = {
-            "let x = none\n": "cannot infer Option type",
-            "let x = some(1)\n    assert(x == some(1))\n": "Option comparison against none only",
-        }
-        for body, message in cases.items():
-            source = f"fn main() -> Unit !{{}} {{\n    {body}}}\n"
-            with tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaisesRegex(ToolchainError, message):
-                    build_native(source, Path(tmp) / "bad", file="bad.tvk")
-        print_source = "import std::io\nfn main() -> Unit !{io} {\n    io::println(some(1))\n}\n"
+    def test_option_printing_equality_and_diagnostics(self):
+        source = """
+import std::io
+
+fn find(found: bool) -> Option<i32> !{} {
+    if found { return some(7) } else { return none }
+}
+
+fn main() -> Unit !{io} {
+    let a: Option<i32> = find(true)
+    let b: Option<i32> = find(true)
+    let c: Option<i32> = find(false)
+    io::println(a)
+    io::println(c)
+    io::println(a == b)
+    io::println(a != b)
+    io::println(a == c)
+    io::println(some(1) == some(1))
+    let nested: Option<Option<i32>> = some(some(42))
+    io::println(nested)
+    io::println(nested == some(some(42)))
+}
+"""
+        expected = [
+            "some(7)", "none", "true", "false", "false", "true",
+            "some(some(42))", "true",
+        ]
+        checked = compile_source(source, "option_print.tvk")
+        self.assertFalse([d for d in checked.diagnostics if d.severity == "error"])
+        interp_out: list[str] = []
+        Interpreter(checked.program, output=interp_out.append).run()
+        self.assertEqual(interp_out, expected)
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ToolchainError, "print does not support type 'Option<Int>'"):
-                build_native(print_source, Path(tmp) / "badprint", file="badprint.tvk")
+            exe = build_native(source, Path(tmp) / "option_print", file="option_print.tvk")
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip().splitlines(), expected)
+        bad = "fn main() -> Unit !{} {\n    let x = none\n}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ToolchainError, "cannot infer Option type"):
+                build_native(bad, Path(tmp) / "bad", file="bad.tvk")
+        c_source = """
+import std::io
+fn find(found: bool) -> Option<i32> !{} {
+    if found { return some(7) } else { return none }
+}
+fn main() -> Unit !{io} {
+    let a: Option<i32> = find(true)
+    let c: Option<i32> = find(false)
+    let nested: Option<Option<i32>> = some(some(42))
+    io::println(a)
+    io::println(a == some(7))
+    io::println(c == none)
+    io::println(nested)
+    io::println(nested == some(some(42)))
+    if let v = a { io::println(v) }
+    if let inner = nested {
+        if let value = inner { io::println(value) }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = build_native(c_source, Path(tmp) / "option_c", file="option_c.tvk", backend="c")
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertEqual(
+                proc.stdout.strip().splitlines(),
+                ["some(7)", "true", "true", "some(some(42))", "true", "7", "42"],
+            )
 
 
 class EnumResultLoweringTests(unittest.TestCase):
@@ -516,6 +633,222 @@ class EmitCliTests(unittest.TestCase):
         self.assertEqual(first.stdout, second.stdout)
         self.assertIn("fn main", first.stdout)
         self.assertIn("builtin print", first.stdout)
+
+
+class PatternMatchLoweringTests(unittest.TestCase):
+    PATTERN_SOURCE = """
+import std::io
+
+enum Shape {
+    Circle(i32),
+    Rect(i32, i32),
+    Empty,
+}
+
+fn classify(n: i32) -> Text !{} {
+    match n {
+        0 => { return "zero" }
+        1 => { return "one" }
+        x if x < 0 => { return "neg" }
+        _ => { return "other" }
+    }
+}
+
+fn main() -> i32 !{io} {
+    io::println(classify(0))
+    io::println(classify(1))
+    io::println(classify(-3))
+    io::println(classify(9))
+    let pair: Tuple<i32, Text> = (5, "hi")
+    match pair {
+        (0, _) => { io::println("zero") }
+        (x, t) => { io::println(x); io::println(t) }
+    }
+    let opt: Option<Option<i32>> = some(some(42))
+    match opt {
+        none => { io::println("none") }
+        some(none) => { io::println("inner none") }
+        some(some(v)) => { io::println(v) }
+    }
+    let sh: Shape = Shape.Rect(3, 4)
+    match sh {
+        Shape.Circle(r) => { io::println(r) }
+        Shape.Rect(w, h) if w == h => { io::println(w * h) }
+        Shape.Rect(w, h) => { io::println(w + h) }
+        Shape.Empty => { io::println("empty") }
+    }
+    let res: Result<i32, Text> = ok(8)
+    match res {
+        ok(v) => { io::println(v) }
+        err(e) => { io::println(e) }
+    }
+    return 0
+}
+"""
+
+    def test_mir_lowers_pattern_instructions(self):
+        module = lower(self.PATTERN_SOURCE)
+        verify_module(module)
+        text = format_mir(module)
+        self.assertIn("= tuple ", text)
+        self.assertIn("tuple_get", text)
+        self.assertIn("enum_tag", text)
+        self.assertIn("enum_payload", text)
+        self.assertIn("is_some", text)
+
+    def test_native_pattern_matching_matches_interpreter(self):
+        checked = compile_source(self.PATTERN_SOURCE, "pattern.tvk")
+        self.assertFalse([d for d in checked.diagnostics if d.severity == "error"])
+        interp_out: list[str] = []
+        Interpreter(checked.program, output=interp_out.append).run()
+        expected = [
+            "zero", "one", "neg", "other", "5", "hi", "42", "7", "8",
+        ]
+        self.assertEqual(interp_out, expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = build_native(self.PATTERN_SOURCE, Path(tmp) / "pattern", file="pattern.tvk")
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip().splitlines(), expected)
+
+    def test_pattern_negative_diagnostics(self):
+        cases = {
+            "non_exhaustive_literal": (
+                "fn main() -> Unit !{} {\n    match 1 {\n        1 => {}\n    }\n}\n",
+                "MATCH_NON_EXHAUSTIVE_001",
+            ),
+            "non_exhaustive_option": (
+                "fn main() -> Unit !{} {\n    let x: Option<i32> = some(1)\n"
+                "    match x { some(v) => {} }\n}\n",
+                "MATCH_NON_EXHAUSTIVE_001",
+            ),
+            "guard_not_exhaustive": (
+                "fn main() -> Unit !{} {\n    let x: Option<i32> = some(1)\n"
+                "    match x { some(v) if v > 0 => {} none => {} }\n}\n",
+                "MATCH_NON_EXHAUSTIVE_001",
+            ),
+            "bad_guard_type": (
+                "fn main() -> Unit !{} {\n    match 1 { x if x => {} _ => {} }\n}\n",
+                "MATCH_GUARD_001",
+            ),
+            "tuple_arity": (
+                "fn main() -> Unit !{} {\n    let p: Tuple<i32, i32> = (1, 2)\n"
+                "    match p { (a, b, c) => {} }\n}\n",
+                "MATCH_PATTERN_ARITY_001",
+            ),
+            "pattern_type_mismatch": (
+                "fn main() -> Unit !{} {\n    match 1 { \"x\" => {} _ => {} }\n}\n",
+                "MATCH_PATTERN_TYPE_001",
+            ),
+        }
+        for name, (source, code) in cases.items():
+            with self.subTest(case=name):
+                result = compile_source(source, name + ".tvk")
+                codes = [d.code for d in result.diagnostics if d.severity == "error"]
+                self.assertIn(code, codes)
+
+
+class GenericsTests(unittest.TestCase):
+    GENERIC_SOURCE = """
+import std::io
+
+struct Box<T> { value: T }
+enum Maybe<T> { Nothing, Just(T) }
+
+fn id<T>(x: T) -> T !{} { return x }
+
+fn make<T>(x: T) -> Maybe<T> !{} { return Maybe.Just(x) }
+
+fn unwrap_or<T>(m: Maybe<T>, fallback: T) -> T !{} {
+    match m {
+        Maybe.Nothing => { return fallback }
+        Maybe.Just(v) => { return v }
+    }
+}
+
+fn count_down<T>(n: i32, value: T) -> T !{} {
+    if n == 0 { return value }
+    return count_down(n - 1, value)
+}
+
+fn main() -> i32 !{io} {
+    io::println(id(42))
+    io::println(id("hi"))
+    let boxed: Box<i32> = Box(value: 7)
+    io::println(boxed.value)
+    io::println(unwrap_or(make(9), 0))
+    let missing: Maybe<i32> = Maybe.Nothing
+    io::println(unwrap_or(missing, 5))
+    let nested: Box<Box<i32>> = Box(value: Box(value: 3))
+    io::println(nested.value.value)
+    io::println(count_down(3, "done"))
+    return 0
+}
+"""
+
+    def test_generics_match_interpreter_and_native(self):
+        checked = compile_source(self.GENERIC_SOURCE, "generics.tvk")
+        self.assertFalse([d for d in checked.diagnostics if d.severity == "error"])
+        interp_out: list[str] = []
+        Interpreter(checked.program, output=interp_out.append).run()
+        expected = ["42", "hi", "7", "9", "5", "3", "done"]
+        self.assertEqual(interp_out, expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = build_native(self.GENERIC_SOURCE, Path(tmp) / "generics", file="generics.tvk")
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip().splitlines(), expected)
+
+    def test_generics_mir_instantiates_concrete_names(self):
+        text = emit_mir(self.GENERIC_SOURCE, file="generics.tvk")
+        self.assertIn("fn id__Int(", text)
+        self.assertIn("fn id__Text(", text)
+        self.assertIn("Box__Int", text)
+        self.assertIn("Maybe__Int", text)
+        self.assertNotIn("fn id<T>", text)
+
+    def test_generics_negative_diagnostics(self):
+        cases = {
+            "duplicate_type_param": (
+                "fn bad<T, T>(x: T) -> T !{} { return x }\nfn main() -> Unit !{} {}\n",
+                "TYPE_PARAM_DUPLICATE_001",
+            ),
+            "wrong_generic_arity": (
+                "struct Box<T> { value: T }\nfn main() -> Unit !{} {\n"
+                "    let x: Box<i32, i32> = Box(value: 1)\n}\n",
+                "TYPE_UNKNOWN_001",
+            ),
+            "generic_mismatch": (
+                "enum Maybe<T> { Nothing, Just(T) }\nfn main() -> Unit !{} {\n"
+                "    let x: Maybe<i32> = Maybe.Just(\"bad\")\n}\n",
+                "TYPE_MISMATCH_001",
+            ),
+        }
+        for name, (source, code) in cases.items():
+            with self.subTest(case=name):
+                result = compile_source(source, name + ".tvk")
+                codes = [d.code for d in result.diagnostics if d.severity == "error"]
+                self.assertIn(code, codes)
+
+    def test_generics_uninferable_native_instantiation_fails(self):
+        source = (
+            "fn make<T>() -> Option<T> !{} { return none }\n"
+            "fn main() -> Unit !{} { let x = make() }\n"
+        )
+        result = compile_source(source, "uninferable.tvk")
+        # Either the checker or the monomorphizer must reject ambiguity.
+        if not [d for d in result.diagnostics if d.severity == "error"]:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ToolchainError, "cannot infer type argument"):
+                    build_native(source, Path(tmp) / "bad", file="uninferable.tvk")
+
+    def test_legacy_c_backend_rejects_generics_explicitly(self):
+        sources = [
+            "fn id<T>(x: T) -> T !{} { return x }\nfn main() -> Unit !{} {}\n",
+            "struct Box<T> { value: T }\nfn main() -> Unit !{} {}\n",
+        ]
+        for index, source in enumerate(sources):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ToolchainError, "does not yet lower generic"):
+                    build_native(source, Path(tmp) / f"c_generic_{index}", file="c_generic.tvk", backend="c")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,16 @@
+[
+  {
+    "code": "TYPE_BINARY_002",
+    "column": 23,
+    "line": 2,
+    "message": "operator + does not support Int and Bool",
+    "severity": "error"
+  },
+  {
+    "code": "NAME_UNDEFINED_001",
+    "column": 12,
+    "line": 3,
+    "message": "unknown name 'missing'",
+    "severity": "error"
+  }
+]

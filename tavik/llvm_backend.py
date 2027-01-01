@@ -33,6 +33,7 @@ from .mir import (
     LoadLocal,
     MirFunction,
     MirModule,
+    OptionEqual,
     OptionIsSome,
     OptionNone,
     OptionSome,
@@ -45,10 +46,13 @@ from .mir import (
     Return,
     ShapeConstruct,
     StoreLocal,
+    TupleConstruct,
+    TupleExtract,
     UnaryOp,
     Unreachable,
     option_inner,
     result_types,
+    split_type_args,
     verify_module,
 )
 
@@ -83,12 +87,18 @@ class LLVMEmitter:
         self._string_counter = 0
         self._strings: dict[str, ir.GlobalVariable] = {}
         self._fn_map: dict[str, ir.Function] = {}
+        self._mir_functions: dict[str, MirFunction] = {
+            fn.name: fn for fn in module.functions
+        }
         self.shapes = module.shapes
         self.enums = module.enums
         self._shape_types: dict[str, ir.Type] = {}
         self._shape_visiting: set[str] = set()
         self._enum_types: dict[str, ir.Type] = {}
         self._enum_visiting: set[str] = set()
+        self._print_helpers: dict[str, ir.Function] = {}
+        self._eq_helpers: dict[str, ir.Function] = {}
+        self._helper_counter = 0
         self._declare_runtime()
         self._declare_functions()
 
@@ -104,7 +114,79 @@ class LLVMEmitter:
             ir.FunctionType(self.i64, [self.ptr]),
             "strlen",
         )
+        self.strcmp = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.i32, [self.ptr, self.ptr]),
+            "strcmp",
+        )
+        self.strncmp = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.i32, [self.ptr, self.ptr, self.i64]),
+            "strncmp",
+        )
+        self.strstr = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.ptr, [self.ptr, self.ptr]),
+            "strstr",
+        )
+        self.memcmp = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.i32, [self.ptr, self.ptr, self.i64]),
+            "memcmp",
+        )
+        self.malloc = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.ptr, [self.i64]),
+            "malloc",
+        )
+        self.strcpy = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.ptr, [self.ptr, self.ptr]),
+            "strcpy",
+        )
+        self.strcat = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.ptr, [self.ptr, self.ptr]),
+            "strcat",
+        )
         self.abort = ir.Function(self.ir_module, ir.FunctionType(ir.VoidType(), []), "abort")
+        self._math_fns: dict[str, ir.Function] = {
+            f"math.{name}": ir.Function(
+                self.ir_module,
+                ir.FunctionType(self.f64, [self.f64]),
+                name,
+            )
+            for name in ("sqrt", "floor", "ceil", "sin", "cos", "log", "exp")
+        }
+        self._math_fns["math.pow"] = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.f64, [self.f64, self.f64]),
+            "pow",
+        )
+        self._ends_with_fn = self._declare_ends_with()
+
+    def _declare_ends_with(self) -> ir.Function:
+        fn = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.i1, [self.ptr, self.ptr]),
+            "tvk_str_ends_with",
+        )
+        entry = fn.append_basic_block("entry")
+        check = fn.append_basic_block("check")
+        fail = fn.append_basic_block("fail")
+        builder = ir.IRBuilder(entry)
+        len_a = builder.call(self.strlen, [fn.args[0]])
+        len_b = builder.call(self.strlen, [fn.args[1]])
+        fits = builder.icmp_signed(">=", len_a, len_b)
+        builder.cbranch(fits, check, fail)
+        builder = ir.IRBuilder(check)
+        offset = builder.sub(len_a, len_b)
+        suffix = builder.gep(fn.args[0], [offset])
+        comparison = builder.call(self.memcmp, [suffix, fn.args[1], len_b])
+        builder.ret(builder.icmp_signed("==", comparison, ir.Constant(self.i32, 0)))
+        builder = ir.IRBuilder(fail)
+        builder.ret(ir.Constant(self.i1, 0))
+        return fn
 
     def _llvm_type(self, type_name: str) -> ir.Type:
         inner = option_inner(type_name)
@@ -113,6 +195,9 @@ class LLVMEmitter:
         result = result_types(type_name)
         if result is not None:
             return ir.LiteralStructType([self.i1, self._llvm_type(result[0]), self._llvm_type(result[1])])
+        generic = split_type_args(type_name)
+        if generic is not None and generic[0] == "Tuple":
+            return ir.LiteralStructType([self._llvm_type(arg) for arg in generic[1]])
         if type_name in self.shapes:
             return self._shape_type(type_name)
         if type_name in self.enums:
@@ -200,7 +285,12 @@ class LLVMEmitter:
     def _declare_functions(self) -> None:
         for fn in self.mir.functions:
             self._validate_function(fn)
-            params = [self._llvm_type(p.type_name) for p in fn.params]
+            params = [
+                self._llvm_type(p.type_name)
+                if p.mode == "own"
+                else self._llvm_type(p.type_name).as_pointer()
+                for p in fn.params
+            ]
             ret = ir.VoidType() if fn.return_type == "Unit" else self._llvm_type(fn.return_type)
             self._fn_map[fn.name] = ir.Function(
                 self.ir_module,
@@ -217,11 +307,6 @@ class LLVMEmitter:
         if unsupported_effects:
             raise LLVMBackendError(
                 f"LLVM backend does not support effects in '{fn.name}': {', '.join(sorted(unsupported_effects))}"
-            )
-        borrowed = sorted({p.mode for p in fn.params if p.mode != "own"})
-        if borrowed:
-            raise LLVMBackendError(
-                f"LLVM backend does not yet lower borrowed parameter modes in function '{fn.name}': {', '.join(borrowed)}"
             )
         for local in fn.locals.values():
             self._llvm_type(local.type_name)
@@ -267,22 +352,30 @@ class LLVMEmitter:
 
     def _emit_function(self, fn: MirFunction) -> None:
         ir_fn = self._fn_map[fn.name]
-        # All locals are stack slots; LLVM's mem2reg/SROA promotes them in optimized builds.
+        # All owned locals are stack slots; LLVM's mem2reg/SROA promotes them
+        # in optimized builds.  Borrowed parameters arrive as pointers and
+        # reads/writes through the parameter operate on the caller's place.
         slots: dict[str, ir.AllocaInstr] = {}
+        borrow_ptrs: dict[str, ir.Value] = {}
         entry = ir_fn.append_basic_block("alloca_entry")
         builder = ir.IRBuilder(entry)
         for local_name, local in fn.locals.items():
+            if local.is_param and local.mode != "own":
+                continue
             slot = builder.alloca(self._llvm_type(local.type_name), name=f"slot_{len(slots)}")
             slots[local_name] = slot
         for param, arg in zip(fn.params, ir_fn.args):
-            builder.store(arg, slots[param.name])
+            if param.mode != "own":
+                borrow_ptrs[param.name] = arg
+            else:
+                builder.store(arg, slots[param.name])
 
         blocks: dict[str, ir.Block] = {}
         for block in fn.blocks:
             blocks[block.label] = ir_fn.append_basic_block(self._safe_label(block.label))
         builder.branch(blocks[fn.entry])
 
-        state = _FunctionState(self, ir_fn, fn, slots, blocks)
+        state = _FunctionState(self, ir_fn, fn, slots, blocks, borrow_ptrs)
         for block in fn.blocks:
             builder = ir.IRBuilder(blocks[block.label])
             for inst in block.instructions:
@@ -300,10 +393,44 @@ class LLVMEmitter:
         return "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in label)
 
     def _load(self, builder: ir.IRBuilder, state: "_FunctionState", name: str) -> ir.Value:
+        if name in state.borrow_ptrs:
+            return builder.load(state.borrow_ptrs[name])
         return builder.load(state.slots[name])
 
     def _store(self, builder: ir.IRBuilder, state: "_FunctionState", name: str, value: ir.Value) -> None:
+        if name in state.borrow_ptrs:
+            builder.store(value, state.borrow_ptrs[name])
+            return
         builder.store(value, state.slots[name])
+
+    def _place_pointer(
+        self,
+        builder: ir.IRBuilder,
+        state: "_FunctionState",
+        root: str,
+        path: list[str],
+    ) -> ir.Value:
+        """Return the LLVM pointer for a MIR place (root local + field path)."""
+        local = state.fn.locals[root]
+        if local.is_param and local.mode != "own":
+            ptr = state.borrow_ptrs[root]
+        else:
+            ptr = state.slots[root]
+        current_type = local.type_name
+        for field_name in path:
+            field_index = self._field_index(current_type, field_name)
+            shape = self.shapes.get(current_type)
+            if shape is None:
+                raise LLVMBackendError(
+                    f"cannot take field pointer '{field_name}' on non-shape type '{current_type}'"
+                )
+            field = shape.fields[field_index]
+            ptr = builder.gep(
+                ptr,
+                [ir.Constant(self.i32, 0), ir.Constant(self.i32, field_index)],
+            )
+            current_type = field.type_name
+        return ptr
 
     def _emit_inst(self, builder: ir.IRBuilder, state: "_FunctionState", inst: Any) -> None:
         fn = state.fn
@@ -333,7 +460,10 @@ class LLVMEmitter:
             if inst.operator == "!":
                 result = builder.icmp_unsigned("==", operand, ir.Constant(self.i1, 0))
             elif inst.operator == "-":
-                result = builder.neg(operand)
+                if inst.type_name == "Float":
+                    result = builder.fneg(operand)
+                else:
+                    result = builder.neg(operand)
             else:
                 raise LLVMBackendError(f"unsupported unary operator '{inst.operator}'")
             self._store(builder, state, inst.dest, result)
@@ -345,7 +475,24 @@ class LLVMEmitter:
             target = self._fn_map.get(inst.callee)
             if target is None:
                 raise LLVMBackendError(f"unknown callee '{inst.callee}'")
-            args = [self._load(builder, state, a) for a in inst.args]
+            callee_fn = self._mir_functions[inst.callee]
+            places = inst.arg_places or [None] * len(inst.args)
+            if len(places) != len(inst.args):
+                raise LLVMBackendError(
+                    f"call to '{inst.callee}' has mismatched borrow place metadata"
+                )
+            args: list[ir.Value] = []
+            for index, (arg, param) in enumerate(zip(inst.args, callee_fn.params)):
+                if param.mode == "own":
+                    args.append(self._load(builder, state, arg))
+                    continue
+                place = places[index]
+                if place is None:
+                    raise LLVMBackendError(
+                        f"call to '{inst.callee}' is missing borrowed place for parameter '{param.name}'"
+                    )
+                root, path = place
+                args.append(self._place_pointer(builder, state, root, path))
             result = builder.call(target, args)
             if inst.dest is not None:
                 self._store(builder, state, inst.dest, result)
@@ -380,6 +527,18 @@ class LLVMEmitter:
             updated = builder.insert_value(aggregate, value, index)
             self._store(builder, state, inst.dest, updated)
             return
+        if isinstance(inst, TupleConstruct):
+            struct_type = self._llvm_type(inst.type_name)
+            aggregate = ir.Constant(struct_type, ir.Undefined)
+            for index, item in enumerate(inst.items):
+                aggregate = builder.insert_value(aggregate, self._load(builder, state, item), index)
+            self._store(builder, state, inst.dest, aggregate)
+            return
+        if isinstance(inst, TupleExtract):
+            aggregate = self._load(builder, state, inst.value)
+            value = builder.extract_value(aggregate, inst.index)
+            self._store(builder, state, inst.dest, value)
+            return
         if isinstance(inst, OptionSome):
             struct_type = self._llvm_type(inst.type_name)
             value = self._load(builder, state, inst.value)
@@ -403,6 +562,15 @@ class LLVMEmitter:
             aggregate = self._load(builder, state, inst.value)
             payload = builder.extract_value(aggregate, 1)
             self._store(builder, state, inst.dest, payload)
+            return
+        if isinstance(inst, OptionEqual):
+            left = self._load(builder, state, inst.left)
+            right = self._load(builder, state, inst.right)
+            helper = self._get_option_eq_helper(inst.type_name)
+            result = builder.call(helper, [left, right])
+            if inst.operator == "!=":
+                result = builder.icmp_unsigned("==", result, ir.Constant(self.i1, 0))
+            self._store(builder, state, inst.dest, result)
             return
         if isinstance(inst, EnumConstruct):
             struct_type = self._enum_type(inst.enum_name)
@@ -470,11 +638,19 @@ class LLVMEmitter:
         if op in {"==", "!=", "<", "<=", ">", ">="}:
             if left_type == "Float":
                 pred = {"==": "==", "!=": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">="}[op]
-                result = builder.fcmp_ordered(pred, left, right)
+                if op == "!=":
+                    # IEEE `!=` is true for NaN operands (unordered).
+                    result = builder.fcmp_unordered(pred, left, right)
+                else:
+                    result = builder.fcmp_ordered(pred, left, right)
             elif left_type == "Bool":
                 if op not in {"==", "!="}:
                     raise LLVMBackendError(f"ordered comparison on Bool is invalid: {op}")
                 result = builder.icmp_unsigned("==" if op == "==" else "!=", left, right)
+            elif left_type == "Text":
+                pred = {"==": "==", "!=": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">="}[op]
+                comparison = builder.call(self.strcmp, [left, right])
+                result = builder.icmp_signed(pred, comparison, ir.Constant(self.i32, 0))
             else:
                 pred = {"==": "==", "!=": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">="}[op]
                 result = builder.icmp_signed(pred, left, right)
@@ -483,6 +659,11 @@ class LLVMEmitter:
 
         if op in {"and", "or"}:
             result = builder.and_(left, right) if op == "and" else builder.or_(left, right)
+            self._store(builder, state, inst.dest, result)
+            return
+
+        if left_type == "Text" and op == "+":
+            result = self._emit_string_concat(builder, left, right)
             self._store(builder, state, inst.dest, result)
             return
 
@@ -541,8 +722,23 @@ class LLVMEmitter:
             else:
                 cmp = builder.icmp_signed(">=", a, ir.Constant(self.i64, 0))
                 result = builder.select(cmp, a, builder.sub(ir.Constant(self.i64, 0), a))
-        elif name == "len":
+        elif name in {"len", "string.len"}:
             result = builder.call(self.strlen, [args[0]])
+        elif name == "string.contains":
+            found = builder.call(self.strstr, [args[0], args[1]])
+            result = builder.icmp_signed("!=", found, ir.Constant(self.ptr, None))
+        elif name == "string.starts_with":
+            length = builder.call(self.strlen, [args[1]])
+            comparison = builder.call(self.strncmp, [args[0], args[1], length])
+            result = builder.icmp_signed("==", comparison, ir.Constant(self.i32, 0))
+        elif name == "string.ends_with":
+            result = builder.call(self._ends_with_fn, [args[0], args[1]])
+        elif name == "string.concat":
+            result = self._emit_string_concat(builder, args[0], args[1])
+        elif name in self._math_fns:
+            result = builder.call(self._math_fns[name], args)
+            if name in {"math.floor", "math.ceil"}:
+                result = builder.fptosi(result, self.i64)
         elif name == "assert":
             self._emit_assert(builder, state, Assert(inst.args[0], "assertion failed"))
             return
@@ -551,29 +747,147 @@ class LLVMEmitter:
         if inst.dest is not None:
             self._store(builder, state, inst.dest, result)
 
+    def _emit_string_concat(self, builder: ir.IRBuilder, left: ir.Value, right: ir.Value) -> ir.Value:
+        len_left = builder.call(self.strlen, [left])
+        len_right = builder.call(self.strlen, [right])
+        total = builder.add(builder.add(len_left, len_right), ir.Constant(self.i64, 1))
+        buffer = builder.call(self.malloc, [total])
+        builder.call(self.strcpy, [buffer, left])
+        builder.call(self.strcat, [buffer, right])
+        return buffer
+
     def _emit_print(self, builder: ir.IRBuilder, type_name: str, value: ir.Value) -> None:
+        if type_name == "Unit":
+            fmt = self._string_ptr(builder, "\n")
+            builder.call(self.printf, [fmt])
+            return
+        self._emit_print_value(builder, type_name, value)
+        fmt = self._string_ptr(builder, "\n")
+        builder.call(self.printf, [fmt])
+
+    def _emit_print_value(self, builder: ir.IRBuilder, type_name: str, value: ir.Value) -> None:
         if type_name == "Int":
-            fmt = self._string_ptr(builder, "%lld\n")
-            builder.call(self.printf, [fmt, value])
+            self._emit_format_call(builder, "%lld", value)
         elif type_name == "Float":
-            fmt = self._string_ptr(builder, "%.9g\n")
-            builder.call(self.printf, [fmt, value])
+            self._emit_format_call(builder, "%.9g", value)
         elif type_name == "Bool":
-            fmt = self._string_ptr(builder, "%s\n")
             text = builder.select(
                 value,
                 self._string_ptr(builder, "true"),
                 self._string_ptr(builder, "false"),
             )
-            builder.call(self.printf, [fmt, text])
+            builder.call(self.printf, [self._string_ptr(builder, "%s"), text])
         elif type_name == "Text":
-            fmt = self._string_ptr(builder, "%s\n")
-            builder.call(self.printf, [fmt, value])
-        elif type_name == "Unit":
-            fmt = self._string_ptr(builder, "\n")
-            builder.call(self.printf, [fmt])
+            builder.call(self.printf, [self._string_ptr(builder, "%s"), value])
+        elif option_inner(type_name) is not None:
+            helper = self._get_option_print_helper(type_name)
+            builder.call(helper, [value])
         else:
             raise LLVMBackendError(f"LLVM print does not support type '{type_name}'")
+
+    def _emit_format_call(self, builder: ir.IRBuilder, fmt: str, value: ir.Value) -> None:
+        builder.call(self.printf, [self._string_ptr(builder, fmt), value])
+
+    def _new_helper_name(self, prefix: str) -> str:
+        self._helper_counter += 1
+        return f"tvk_{prefix}_{self._helper_counter}"
+
+    def _get_option_print_helper(self, type_name: str) -> ir.Function:
+        existing = self._print_helpers.get(type_name)
+        if existing is not None:
+            return existing
+        inner = option_inner(type_name)
+        if inner is None:
+            raise LLVMBackendError(f"print helper requires Option type, got '{type_name}'")
+        fn = ir.Function(
+            self.ir_module,
+            ir.FunctionType(ir.VoidType(), [self._llvm_type(type_name)]),
+            self._new_helper_name("print_option"),
+        )
+        self._print_helpers[type_name] = fn
+        entry = fn.append_basic_block("entry")
+        some_block = fn.append_basic_block("some")
+        none_block = fn.append_basic_block("none")
+        builder = ir.IRBuilder(entry)
+        tag = builder.extract_value(fn.args[0], 0)
+        builder.cbranch(tag, some_block, none_block)
+        none_builder = ir.IRBuilder(none_block)
+        none_builder.call(self.printf, [self._string_ptr(none_builder, "%s"), self._string_ptr(none_builder, "none")])
+        none_builder.ret_void()
+        some_builder = ir.IRBuilder(some_block)
+        some_builder.call(self.printf, [self._string_ptr(some_builder, "%s"), self._string_ptr(some_builder, "some(")])
+        payload = some_builder.extract_value(fn.args[0], 1)
+        self._emit_print_value(some_builder, inner, payload)
+        some_builder.call(self.printf, [self._string_ptr(some_builder, "%s"), self._string_ptr(some_builder, ")")])
+        some_builder.ret_void()
+        return fn
+
+    def _value_eq(self, builder: ir.IRBuilder, type_name: str, a: ir.Value, b: ir.Value) -> ir.Value:
+        inner = option_inner(type_name)
+        if inner is not None:
+            return builder.call(self._get_option_eq_helper(type_name), [a, b])
+        generic = split_type_args(type_name)
+        if generic is not None and generic[0] == "Tuple":
+            result = ir.Constant(self.i1, 1)
+            for index, arg_type in enumerate(generic[1]):
+                left = builder.extract_value(a, index)
+                right = builder.extract_value(b, index)
+                result = builder.and_(result, self._value_eq(builder, arg_type, left, right))
+            return result
+        if type_name == "Int" or type_name == "Bool":
+            return builder.icmp_unsigned("==", a, b)
+        if type_name == "Float":
+            return builder.fcmp_ordered("==", a, b)
+        if type_name == "Text":
+            comparison = builder.call(self.strcmp, [a, b])
+            return builder.icmp_signed("==", comparison, ir.Constant(self.i32, 0))
+        if type_name in self.shapes:
+            shape = self.shapes[type_name]
+            result = ir.Constant(self.i1, 1)
+            for index, field_decl in enumerate(shape.fields):
+                left_field = builder.extract_value(a, index)
+                right_field = builder.extract_value(b, index)
+                field_eq = self._value_eq(builder, field_decl.type_name, left_field, right_field)
+                result = builder.and_(result, field_eq)
+            return result
+        raise LLVMBackendError(f"LLVM equality does not support payload type '{type_name}'")
+
+    def _get_option_eq_helper(self, type_name: str) -> ir.Function:
+        existing = self._eq_helpers.get(type_name)
+        if existing is not None:
+            return existing
+        inner = option_inner(type_name)
+        if inner is None:
+            raise LLVMBackendError(f"equality helper requires Option type, got '{type_name}'")
+        option_type = self._llvm_type(type_name)
+        fn = ir.Function(
+            self.ir_module,
+            ir.FunctionType(self.i1, [option_type, option_type]),
+            self._new_helper_name("eq_option"),
+        )
+        self._eq_helpers[type_name] = fn
+        entry = fn.append_basic_block("entry")
+        same_tags = fn.append_basic_block("same_tags")
+        differ = fn.append_basic_block("differ")
+        both_some = fn.append_basic_block("both_some")
+        both_none = fn.append_basic_block("both_none")
+        builder = ir.IRBuilder(entry)
+        left_tag = builder.extract_value(fn.args[0], 0)
+        right_tag = builder.extract_value(fn.args[1], 0)
+        tags_equal = builder.icmp_unsigned("==", left_tag, right_tag)
+        builder.cbranch(tags_equal, same_tags, differ)
+        builder = ir.IRBuilder(differ)
+        builder.ret(ir.Constant(self.i1, 0))
+        builder = ir.IRBuilder(same_tags)
+        builder.cbranch(left_tag, both_some, both_none)
+        builder = ir.IRBuilder(both_none)
+        builder.ret(ir.Constant(self.i1, 1))
+        builder = ir.IRBuilder(both_some)
+        left_payload = builder.extract_value(fn.args[0], 1)
+        right_payload = builder.extract_value(fn.args[1], 1)
+        equal = self._value_eq(builder, inner, left_payload, right_payload)
+        builder.ret(equal)
+        return fn
 
     def _emit_assert(self, builder: ir.IRBuilder, state: "_FunctionState", inst: Assert) -> None:
         cond = self._load(builder, state, inst.condition)
@@ -598,13 +912,13 @@ class LLVMEmitter:
         if isinstance(term, Jump):
             builder.branch(state.blocks[term.target])
         elif isinstance(term, Branch):
-            cond = builder.load(state.slots[term.condition])
+            cond = self._load(builder, state, term.condition)
             builder.cbranch(cond, state.blocks[term.true_label], state.blocks[term.false_label])
         elif isinstance(term, Return):
             if state.fn.return_type == "Unit":
                 builder.ret_void()
             else:
-                value = builder.load(state.slots[term.value])
+                value = self._load(builder, state, term.value)
                 builder.ret(value)
         elif isinstance(term, Unreachable):
             builder.unreachable()
@@ -629,12 +943,13 @@ class LLVMEmitter:
 
 
 class _FunctionState:
-    def __init__(self, emitter, ir_fn, fn, slots, blocks):
+    def __init__(self, emitter, ir_fn, fn, slots, blocks, borrow_ptrs=None):
         self.emitter = emitter
         self.ir_fn = ir_fn
         self.fn = fn
         self.slots = slots
         self.blocks = blocks
+        self.borrow_ptrs = borrow_ptrs or {}
         self.active_builder = None
 
 

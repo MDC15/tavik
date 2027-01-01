@@ -1,0 +1,52 @@
+import std::io
+
+struct Point { x: i32, y: i32 }
+enum Maybe<T> { Nothing, Just(T) }
+trait Show { fn show(self: &Self) -> String !{} }
+
+impl Show for Point {
+    fn show(self: &Self) -> String !{} {
+        return "point"
+    }
+}
+
+fn inspect<T: Show>(value: T) -> String !{} {
+    return value.show()
+}
+
+fn bump(inout n: i32) -> Unit !{} {
+    n += 1
+}
+
+fn add_x(viewmut p: Point, amount: i32) -> Unit !{} {
+    p.x += amount
+}
+
+fn classify(n: i32) -> Text !{} {
+    match n {
+        0 => { return "zero" }
+        x if x < 0 => { return "negative" }
+        _ => { return "positive" }
+    }
+}
+
+fn main() -> i32 !{io} {
+    var p: Point = Point(x: 2, y: 3)
+    var n: i32 = 4
+    add_x(p, 5)
+    bump(n)
+    let maybe: Option<i32> = some(n)
+    let missing: Option<i32> = none
+    io::println(p.x)
+    io::println(inspect(p))
+    io::println(maybe)
+    io::println(maybe == some(5))
+    io::println(missing)
+    let boxed: Maybe<i32> = Maybe.Just(9)
+    match boxed {
+        Maybe.Nothing => { io::println("nothing") }
+        Maybe.Just(value) => { io::println(value) }
+    }
+    io::println(classify(-2))
+    return 0
+}

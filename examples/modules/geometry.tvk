@@ -1,0 +1,9 @@
+pub struct Point { x: i32, y: i32 }
+
+pub fn scaled_sum(p: Point, factor: i32) -> i32 !{} {
+    return (p.x + p.y) * factor
+}
+
+fn secret() -> i32 !{} {
+    return 7
+}

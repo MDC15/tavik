@@ -20,6 +20,14 @@ examples:
 	$(UV) run python -m tavik run examples/enums_result.tvk
 	$(UV) run python -m tavik build examples/enums_result.tvk -o build/enums_result
 	./build/enums_result
+	$(UV) run python -m tavik check examples/features_0_3.tvk
+	$(UV) run python -m tavik run examples/features_0_3.tvk
+	$(UV) run python -m tavik build examples/features_0_3.tvk -o build/features_0_3
+	./build/features_0_3
+	$(UV) run python -m tavik check examples/modules/main.tvk
+	$(UV) run python -m tavik run examples/modules/main.tvk
+	$(UV) run python -m tavik build examples/modules/main.tvk -o build/modules
+	./build/modules
 runtime:
 	mkdir -p build
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -Iruntime -c runtime/tavik_runtime.c -o build/tavik_runtime.o

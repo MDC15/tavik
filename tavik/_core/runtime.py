@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import copy
 from typing import Any
+
+from ..stdlib_ops import call_math, call_string, utf8_len
+from ..traits import impl_function_name
 from . import ast
 from .values import Quantity
 
@@ -76,6 +79,14 @@ class Interpreter:
         self.functions = {d.name: d for d in program.declarations if isinstance(d, ast.FunctionDecl)}
         self.shapes = {d.name: d for d in program.declarations if isinstance(d, ast.ShapeDecl)}
         self.enums = {d.name: d for d in program.declarations if isinstance(d, ast.EnumDecl)}
+        self.impl_methods: dict[tuple[str, str], str] = {}
+        for decl in program.declarations:
+            if isinstance(decl, ast.ImplDecl):
+                for method in decl.methods:
+                    self.impl_methods.setdefault(
+                        (decl.for_type, method.name),
+                        impl_function_name(decl.trait_name, decl.for_type, method.name),
+                    )
         self.output = output or print
         self.global_env = Environment()
 
@@ -169,27 +180,142 @@ class Interpreter:
             return
         if isinstance(stmt, ast.MatchStmt):
             value = self.eval_expr(stmt.value, env)
-            if not isinstance(value, PEnum):
-                raise TavikRuntimeError("match expects an enum value")
             for arm in stmt.arms:
-                pattern = arm.pattern
-                if pattern.variant is None:
-                    self.exec_block(arm.body, env)
-                    return
-                if pattern.enum_name == value.name and pattern.variant == value.variant:
-                    if len(pattern.bindings) != len(value.payload):
-                        raise TavikRuntimeError(f"variant '{value.variant}' payload arity mismatch")
-                    child = Environment(env)
-                    for name, item in zip(pattern.bindings, value.payload):
-                        child.define(name, item, mutable=False)
-                    self.exec_block(arm.body, child)
-                    return
-            raise TavikRuntimeError(f"non-exhaustive match at runtime for {value.name}.{value.variant}")
+                bindings = self.match_pattern(arm.pattern, value)
+                if bindings is None:
+                    continue
+                child = Environment(env)
+                for name, item in bindings.items():
+                    child.define(name, item, mutable=False)
+                if arm.guard is not None and not self.truthy(self.eval_expr(arm.guard, child)):
+                    continue
+                self.exec_block(arm.body, child)
+                return
+            raise TavikRuntimeError(f"non-exhaustive match at runtime for {self.stringify(value)}")
         if isinstance(stmt, ast.ExprStmt):
             self.eval_expr(stmt.expression, env); return
         if isinstance(stmt, ast.ArenaStmt):
             self.exec_block(stmt.body, env); return
         raise TavikRuntimeError(f"unsupported statement {type(stmt).__name__}")
+
+    def match_pattern(self, pattern: ast.MatchPattern, value: Any) -> dict[str, Any] | None:
+        kind = pattern.kind
+        if kind in {"wildcard"} or (kind == "variant" and pattern.variant is None):
+            return {}
+        if kind == "binding":
+            return {pattern.name or "": value}
+        if kind == "literal":
+            if pattern.literal_type == "None":
+                return {} if value is NONE else None
+            if pattern.literal_type == "Bool":
+                if not isinstance(value, bool):
+                    return None
+            elif pattern.literal_type == "Int":
+                if not isinstance(value, int) or isinstance(value, bool):
+                    return None
+            elif pattern.literal_type == "Float":
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    return None
+            elif pattern.literal_type == "Text":
+                if not isinstance(value, str):
+                    return None
+            return {} if value == pattern.literal else None
+        if kind == "tuple":
+            if not isinstance(value, tuple) or len(value) != len(pattern.items):
+                return None
+            result: dict[str, Any] = {}
+            for item, subvalue in zip(pattern.items, value):
+                bindings = self.match_pattern(item, subvalue)
+                if bindings is None:
+                    return None
+                result.update(bindings)
+            return result
+        if kind == "variant":
+            if not isinstance(value, PEnum) or value.name != pattern.enum_name or value.variant != pattern.variant:
+                return None
+            items = pattern.items
+            if not items and pattern.bindings:
+                items = [ast.MatchPattern(pattern.start, pattern.end, None, None, [], kind="binding", name=name)
+                         for name in pattern.bindings]
+            if len(items) != len(value.payload):
+                raise TavikRuntimeError(f"variant '{value.variant}' payload arity mismatch")
+            result = {}
+            for item, subvalue in zip(items, value.payload):
+                bindings = self.match_pattern(item, subvalue)
+                if bindings is None:
+                    return None
+                result.update(bindings)
+            return result
+        if kind == "constructor":
+            if pattern.name == "some":
+                if not isinstance(value, Some) or len(pattern.items) != 1:
+                    return None
+                return self.match_pattern(pattern.items[0], value.value)
+            if pattern.name in {"ok", "err"}:
+                if not isinstance(value, PResult) or len(pattern.items) != 1:
+                    return None
+                ok = pattern.name == "ok"
+                if value.ok != ok:
+                    return None
+                return self.match_pattern(pattern.items[0], value.value)
+            return None
+        return None
+
+    def runtime_type_name(self, value: Any) -> str:
+        if isinstance(value, PShape):
+            return value.name
+        if isinstance(value, PEnum):
+            return value.name
+        if isinstance(value, bool):
+            return "Bool"
+        if isinstance(value, int):
+            return "Int"
+        if isinstance(value, float):
+            return "Float"
+        if isinstance(value, str):
+            return "Text"
+        if isinstance(value, Some):
+            return "Option"
+        if isinstance(value, PResult):
+            return "Result"
+        if isinstance(value, tuple):
+            return "Tuple"
+        return "Unknown"
+
+    def _root_name(self, node: ast.Node) -> str | None:
+        if isinstance(node, ast.Name):
+            return node.value
+        if isinstance(node, ast.FieldAccess):
+            return self._root_name(node.target)
+        return None
+
+    def try_method_call(self, node: ast.Call, env: Environment):
+        if not isinstance(node.callee, ast.FieldAccess):
+            return None
+        receiver_node = node.callee.target
+        root = self._root_name(receiver_node)
+        if root is not None and env.find_cell(root) is None:
+            return None
+        receiver = self.eval_expr(receiver_node, env)
+        type_name = self.runtime_type_name(receiver)
+        function_name = self.impl_methods.get((type_name, node.callee.name))
+        if function_name is None or function_name not in self.functions:
+            return None
+        decl = self.functions[function_name]
+        named: dict[str, Any] = {}
+        if decl.params:
+            named[decl.params[0].name] = receiver
+        for index, arg in enumerate(node.arguments):
+            param = (
+                next((p for p in decl.params[1:] if p.name == arg.name), None)
+                if arg.name
+                else (decl.params[index + 1] if index + 1 < len(decl.params) else None)
+            )
+            if arg.name:
+                named[arg.name] = self.eval_expr(arg.value, env)
+            else:
+                named[param.name if param else f"arg{index}"] = self.eval_expr(arg.value, env)
+        return self.call_function(function_name, [], named)
 
     def eval_expr(self, node: ast.Node, env: Environment):
         if isinstance(node, ast.Literal): return node.value
@@ -218,6 +344,8 @@ class Interpreter:
             lower = self.eval_expr(node.lower, env)
             upper = self.eval_expr(node.upper, env)
             return lower <= value <= upper
+        if isinstance(node, ast.TupleExpr):
+            return tuple(self.eval_expr(item, env) for item in node.items)
         if isinstance(node, ast.FieldAccess):
             qname = self.qualified_name(node)
             variant = self.enum_variant(qname)
@@ -258,7 +386,19 @@ class Interpreter:
             if qname == "min": return min(self.eval_expr(a.value, env) for a in node.arguments)
             if qname == "max": return max(self.eval_expr(a.value, env) for a in node.arguments)
             if qname == "abs": return abs(self.eval_expr(node.arguments[0].value, env))
-            if qname == "len": return len(self.eval_expr(node.arguments[0].value, env))
+            if qname == "len": return utf8_len(self.eval_expr(node.arguments[0].value, env))
+            if qname.startswith("string."):
+                values = [self.eval_expr(arg.value, env) for arg in node.arguments]
+                try:
+                    return call_string(qname.split(".", 1)[1], values)
+                except (ValueError, IndexError) as exc:
+                    raise TavikRuntimeError(str(exc)) from exc
+            if qname.startswith("math."):
+                values = [self.eval_expr(arg.value, env) for arg in node.arguments]
+                try:
+                    return call_math(qname.split(".", 1)[1], values)
+                except (ValueError, IndexError) as exc:
+                    raise TavikRuntimeError(str(exc)) from exc
             if qname == "print":
                 self.output(self.stringify(self.eval_expr(node.arguments[0].value, env))); return None
             if qname == "assert":
@@ -272,6 +412,32 @@ class Interpreter:
             if qname == "ui.submit": return None
             if qname in {"net.get", "disk.read"}:
                 raise TavikRuntimeError(f"host capability '{qname}' is not connected to the Tavik runtime")
+            if isinstance(node.callee, ast.FieldAccess):
+                root = self._root_name(node.callee.target)
+                if root is None or env.find_cell(root) is not None:
+                    type_name = self.runtime_type_name(self.eval_expr(node.callee.target, env))
+                    function_name = self.impl_methods.get((type_name, node.callee.name))
+                    if function_name is not None and function_name in self.functions:
+                        decl = self.functions[function_name]
+                        receiver_param = decl.params[0] if decl.params else None
+                        if receiver_param is not None and receiver_param.mode in {"inout", "viewmut"}:
+                            receiver = self.eval_lvalue(node.callee.target, env)
+                        else:
+                            receiver = self.eval_expr(node.callee.target, env)
+                        named: dict[str, Any] = {}
+                        if receiver_param is not None:
+                            named[receiver_param.name] = receiver
+                        for index, arg in enumerate(node.arguments):
+                            param = (
+                                next((p for p in decl.params[1:] if p.name == arg.name), None)
+                                if arg.name
+                                else (decl.params[index + 1] if index + 1 < len(decl.params) else None)
+                            )
+                            if arg.name:
+                                named[arg.name] = self.eval_expr(arg.value, env)
+                            else:
+                                named[param.name if param else f"arg{index}"] = self.eval_expr(arg.value, env)
+                        return self.call_function(function_name, [], named)
             raise TavikRuntimeError(f"unknown function '{qname}'")
         raise TavikRuntimeError(f"unsupported expression {type(node).__name__}")
 
@@ -359,6 +525,8 @@ class Interpreter:
                 args = ", ".join(self.stringify(item) for item in value.payload)
                 return f"{value.name}.{value.variant}({args})"
             return f"{value.name}.{value.variant}"
+        if isinstance(value, tuple):
+            return "(" + ", ".join(self.stringify(item) for item in value) + ")"
         if isinstance(value, Quantity): return str(value)
         if isinstance(value, PShape): return f"{value.name}({', '.join(f'{k}: {self.stringify(v)}' for k,v in value.fields.items())})"
         return str(value)
